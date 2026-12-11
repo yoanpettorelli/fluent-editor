@@ -846,6 +846,120 @@ fn table_filtering_and_sorting() {
 }
 
 #[test]
+fn identical_translation_is_missing_until_explicitly_approved() {
+    let tmp = TempDir::new("identical-unapproved");
+    tmp.write(
+        "locales/en-US/app.ftl",
+        "hello = Hello\nbye = Bye\n-brand-name = Aurora\n",
+    );
+    // hello is byte-identical to the source (e.g. copied by some other
+    // tool); bye is genuinely translated.
+    tmp.write(
+        "locales/fr/app.ftl",
+        "hello = Hello\nbye = Au revoir\n-brand-name = Aurora\n",
+    );
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+    let hello = EntryKey::message("hello");
+
+    assert!(project.is_identical_to_source("fr", rel, &hello));
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Missing
+    );
+    let progress = project.progress("fr", None);
+    assert_eq!(progress.total, 2, "terms stay out of progress");
+    assert_eq!(progress.translated, 1);
+    assert_eq!(progress.missing, 1);
+
+    // The table model agrees.
+    let rows = project.table_rows(rel, &["fr".to_string()]);
+    let cell = &rows.iter().find(|r| r.key == hello).unwrap().cells["fr"];
+    assert_eq!(cell.status, TranslationStatus::Missing);
+    assert!(cell.present);
+
+    // Explicit approval is what makes identical text count as done.
+    project.approve("fr", rel, &hello).unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Approved
+    );
+    let progress = project.progress("fr", None);
+    assert_eq!(progress.translated, 2);
+    assert_eq!(progress.approved, 1);
+    assert_eq!(progress.missing, 0);
+
+    // Revoking returns it to untranslated-identical.
+    project.revoke_approval("fr", rel, &hello).unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Missing
+    );
+}
+
+#[test]
+fn identical_term_stays_translated_and_partial_identity_translates() {
+    let tmp = TempDir::new("identical-terms");
+    tmp.write(
+        "locales/en-US/app.ftl",
+        "-brand-name = Aurora\nmsg = Main\n    .title = Title\n",
+    );
+    // Term identical by design; msg has an identical value but a
+    // translated attribute, so the entry as a whole is translated.
+    tmp.write(
+        "locales/fr/app.ftl",
+        "-brand-name = Aurora\nmsg = Main\n    .title = Titre\n",
+    );
+    let project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+
+    let term_key = EntryKey::term("brand-name");
+    let source_term = project
+        .source_file(rel)
+        .and_then(|f| f.get_entry(&term_key))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        project.translation_status("fr", rel, &source_term, &term_key),
+        TranslationStatus::Translated
+    );
+
+    assert!(!project.is_identical_to_source("fr", rel, &EntryKey::message("msg")));
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "msg"),
+        TranslationStatus::Translated
+    );
+}
+
+#[test]
+fn editing_approved_translation_to_source_text_needs_review_then_missing() {
+    let tmp = TempDir::new("identical-after-approval");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+    let hello = EntryKey::message("hello");
+    project.approve("fr", rel, &hello).unwrap();
+
+    // Replacing the approved translation with the source text: the
+    // approval is stale (Needs Review wins over identical-Missing).
+    project
+        .apply_edit("fr", rel, &hello, &value_part("Hello"))
+        .unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::NeedsReview
+    );
+
+    // Without an approval record, identical text is simply untranslated.
+    project.revoke_approval("fr", rel, &hello).unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Missing
+    );
+}
+
+#[test]
 fn switching_source_locale_reworks_progress() {
     let tmp = TempDir::new("source-switch");
     tmp.write("locales/en-US/app.ftl", "hello = Hello\n");

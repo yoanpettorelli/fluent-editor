@@ -139,6 +139,27 @@ pub fn entry_fingerprint(entry: Option<&AstEntry>) -> u64 {
     stable_hash(&joined)
 }
 
+/// Whether two entries have exactly the same editable content: same
+/// parts with the same canonical pattern texts. This is the "identical
+/// to the source" test behind the rule that unapproved identical
+/// translations count as untranslated — text that merely *looks*
+/// translated because it was copied (in this session via seed tracking,
+/// or in some earlier session/tool) must not silently count as done.
+pub fn entries_identical(source: Option<&AstEntry>, target: Option<&AstEntry>) -> bool {
+    let (Some(source), Some(target)) = (source, target) else {
+        return false;
+    };
+    let source_parts = entry_parts(source);
+    let target_parts = entry_parts(target);
+    if source_parts.is_empty() || source_parts.len() != target_parts.len() {
+        return false;
+    }
+    source_parts
+        .iter()
+        .zip(target_parts.iter())
+        .all(|((sp, s), (tp, t))| sp == tp && pattern_to_text(s) == pattern_to_text(t))
+}
+
 /// Identity of one approval: a message in one file of one locale.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ApprovalKey {

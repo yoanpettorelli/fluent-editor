@@ -123,13 +123,21 @@ pub struct LocaleCatalog {
 }
 
 /// Effective status of one message in one target locale: the validation
-/// outcome ([`MessageStatus`]) refined by approval metadata.
+/// outcome ([`MessageStatus`]) refined by approval metadata and by the
+/// identical-to-source rule.
 ///
-/// * **Missing** — absent, cleared, or still an untranslated source copy.
+/// * **Missing** — absent, cleared, still an untranslated source copy,
+///   or present but *identical to the source text* with no approval
+///   backing it: identical text cannot be told apart from an
+///   untranslated copy, so it stays untranslated until explicitly
+///   approved (see `Project::keep_source_and_approve`). Terms are
+///   exempt — they are identical by design and outside progress counts.
 /// * **Invalid** — present but has validation errors.
-/// * **Translated** — present and valid, not (yet) approved.
+/// * **Translated** — present, valid, different from the source, and
+///   not (yet) approved.
 /// * **Approved** — present and valid, and the approval record's
 ///   fingerprints still match the current target and source contents.
+///   (This is also how intentionally identical text becomes done.)
 /// * **Needs Review** — present and valid, but an approval exists whose
 ///   fingerprints no longer match: the translation (or the source) was
 ///   edited after approval, so the approval no longer covers this text.
@@ -206,8 +214,10 @@ impl From<MessageStatus> for TranslationStatus {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
-    /// Present and valid messages: plain Translated + Approved +
-    /// Needs Review. (Coverage: `fraction()` is based on this, so an
+    /// Present, valid, and translation-counting messages: plain
+    /// Translated + Approved + Needs Review. Identical-to-source text
+    /// without a current approval counts as Missing instead, so it is
+    /// not in here. (Coverage: `fraction()` is based on this, so an
     /// approval never lowers a locale's completion.)
     pub translated: usize,
     /// Of `translated`, those whose approval record still matches.
@@ -788,21 +798,28 @@ impl Project {
             relative_path: rel.to_path_buf(),
             entry_key: key.clone(),
         };
-        let Some(record) = self.state.approval(&approval_key) else {
-            return base;
-        };
         let target_entry = self
             .file_for(target_locale, rel)
             .and_then(|f| f.get_entry(key));
-        let current = crate::metadata::ApprovalRecord {
-            target_hash: crate::metadata::entry_fingerprint(target_entry),
-            source_hash: crate::metadata::entry_fingerprint(Some(source_entry)),
-        };
-        if current == *record {
-            TranslationStatus::Approved
-        } else {
-            TranslationStatus::NeedsReview
+        if let Some(record) = self.state.approval(&approval_key) {
+            let current = crate::metadata::ApprovalRecord {
+                target_hash: crate::metadata::entry_fingerprint(target_entry),
+                source_hash: crate::metadata::entry_fingerprint(Some(source_entry)),
+            };
+            return if current == *record {
+                TranslationStatus::Approved
+            } else {
+                TranslationStatus::NeedsReview
+            };
         }
+        // No approval record: text identical to the source counts as
+        // untranslated, however it got there. (Terms exempt — identical
+        // by design.) An approval record above is what makes identical
+        // text legitimately done.
+        if !key.is_term() && crate::metadata::entries_identical(Some(source_entry), target_entry) {
+            return TranslationStatus::Missing;
+        }
+        base
     }
 
     /// Effective status (validation + approval) of one source entry in
@@ -816,6 +833,19 @@ impl Project {
     ) -> TranslationStatus {
         let validation = self.validate(target_locale, rel, source_entry, key);
         self.effective_status(validation.status, target_locale, rel, source_entry, key)
+    }
+
+    /// Whether the target entry's editable content is exactly the
+    /// source entry's (both present). Structural only — unlike the
+    /// effective status, terms are not exempted here; callers decide
+    /// how to present it. Used by the UI to offer "Keep source text &
+    /// approve" exactly where it applies.
+    pub fn is_identical_to_source(&self, target_locale: &str, rel: &Path, key: &EntryKey) -> bool {
+        let source_entry = self.source_file(rel).and_then(|f| f.get_entry(key));
+        let target_entry = self
+            .file_for(target_locale, rel)
+            .and_then(|f| f.get_entry(key));
+        crate::metadata::entries_identical(source_entry, target_entry)
     }
 
     /// The stored approval record for one message, if any. Note a record
@@ -838,7 +868,10 @@ impl Project {
     /// and source fingerprints in the separate metadata store (saved
     /// immediately) so later edits on either side demote the message to
     /// Needs Review. Only a present, valid translation of a source
-    /// message in a non-source locale can be approved.
+    /// message in a non-source locale can be approved. Approving an
+    /// entry whose text is identical to the source is exactly how such
+    /// text stops counting as untranslated (validation passes it with
+    /// only the identical-text warning).
     pub fn approve(
         &mut self,
         target_locale: &str,
