@@ -361,10 +361,17 @@ pub struct Project {
     /// preference (`.fluent-editor/project.meta`) rather than the
     /// heuristic guess used on a project's first-ever open.
     source_locale_saved: bool,
-    /// Approval records persisted in `.fluent-editor/state.tsv`,
-    /// separately from the catalogs (approvals are review state, not
-    /// translation content, and must never leak into `.ftl` files).
+    /// Untranslated-seed records persisted in
+    /// `.fluent-editor/state.tsv`, separately from the catalogs.
     state: crate::metadata::StateStore,
+    /// Approval records, loaded from the per-catalog JSON files
+    /// (`<locale>/<catalog>.approvals.json`) sitting next to each
+    /// catalog. Approvals are review state, not translation content,
+    /// and must never leak into `.ftl` files.
+    approvals: BTreeMap<crate::metadata::ApprovalKey, crate::metadata::ApprovalRecord>,
+    /// (locale, catalog) pairs whose approvals JSON needs writing
+    /// (changes from approve/revoke, legacy migration, …).
+    approvals_dirty: BTreeSet<(String, PathBuf)>,
     locales: BTreeMap<String, LocaleCatalog>,
 }
 
@@ -637,12 +644,49 @@ impl Project {
                 file.mark_copied(&seed.entry_key, seed.part.clone());
             }
         }
+        // Load approvals from each target catalog's sibling JSON file,
+        // then migrate any legacy TSV approval records (JSON wins on
+        // conflicts; migrated files are marked dirty so the next save
+        // writes them out as JSON and future opens need no migration).
+        let mut approvals: BTreeMap<crate::metadata::ApprovalKey, crate::metadata::ApprovalRecord> =
+            BTreeMap::new();
+        for (code, locale) in &locales {
+            if *code == source_locale {
+                continue;
+            }
+            for (rel, file) in &locale.files {
+                for (id, record) in crate::metadata::load_approvals_for(&file.path) {
+                    approvals.insert(
+                        crate::metadata::ApprovalKey {
+                            locale: code.clone(),
+                            relative_path: rel.clone(),
+                            entry_key: crate::catalog::EntryKey::parse(&id),
+                        },
+                        record,
+                    );
+                }
+            }
+        }
+        let mut approvals_dirty: BTreeSet<(String, PathBuf)> = BTreeSet::new();
+        for (key, record) in state.take_legacy_approvals() {
+            if key.locale == source_locale
+                || !locales
+                    .get(&key.locale)
+                    .is_some_and(|l| l.files.contains_key(&key.relative_path))
+            {
+                continue;
+            }
+            approvals.entry(key.clone()).or_insert(record);
+            approvals_dirty.insert((key.locale, key.relative_path));
+        }
         Ok(Self {
             root,
             locales_root,
             source_locale,
             source_locale_saved,
             state,
+            approvals,
+            approvals_dirty,
             locales,
         })
     }
@@ -733,11 +777,13 @@ impl Project {
                 .any(|l| l.files.values().any(|f| f.is_dirty()))
     }
 
-    /// Whether approval/seed metadata has changes not yet written to
-    /// `.fluent-editor/state.tsv`. (Approvals are saved immediately when
-    /// recorded; this covers seed bookkeeping from catalog edits.)
+    /// Whether seed metadata (`.fluent-editor/state.tsv`) or any
+    /// per-catalog approvals JSON has changes not yet written.
+    /// (Approvals are normally saved immediately when recorded; this
+    /// covers seed bookkeeping from catalog edits and one-time legacy
+    /// migration.)
     pub fn metadata_dirty(&self) -> bool {
-        self.state.is_dirty()
+        self.state.is_dirty() || !self.approvals_dirty.is_empty()
     }
 
     pub fn dirty_file_count(&self) -> usize {
@@ -801,7 +847,7 @@ impl Project {
         let target_entry = self
             .file_for(target_locale, rel)
             .and_then(|f| f.get_entry(key));
-        if let Some(record) = self.state.approval(&approval_key) {
+        if let Some(record) = self.approvals.get(&approval_key) {
             let current = crate::metadata::ApprovalRecord {
                 target_hash: crate::metadata::entry_fingerprint(target_entry),
                 source_hash: crate::metadata::entry_fingerprint(Some(source_entry)),
@@ -857,7 +903,7 @@ impl Project {
         rel: &Path,
         key: &EntryKey,
     ) -> Option<&crate::metadata::ApprovalRecord> {
-        self.state.approval(&crate::metadata::ApprovalKey {
+        self.approvals.get(&crate::metadata::ApprovalKey {
             locale: target_locale.to_string(),
             relative_path: rel.to_path_buf(),
             entry_key: key.clone(),
@@ -912,19 +958,34 @@ impl Project {
             relative_path: rel.to_path_buf(),
             entry_key: key.clone(),
         };
-        let was_dirty = self.state.is_dirty();
-        let previous = self.state.set_approval(approval_key.clone(), record);
-        if let Err(err) = self.state.save(&self.root) {
-            self.state.restore_approval(approval_key, previous);
-            self.state.set_dirty(was_dirty);
+        let file_key = (target_locale.to_string(), rel.to_path_buf());
+        let was_dirty = self.approvals_dirty.contains(&file_key);
+        let previous = self.approvals.insert(approval_key.clone(), record);
+        self.approvals_dirty.insert(file_key.clone());
+        if let Err(err) = self.save_approval_file(target_locale, rel) {
+            match previous {
+                Some(record) => {
+                    self.approvals.insert(approval_key, record);
+                }
+                None => {
+                    self.approvals.remove(&approval_key);
+                }
+            }
+            if was_dirty {
+                self.approvals_dirty.insert(file_key);
+            } else {
+                self.approvals_dirty.remove(&file_key);
+            }
             return Err(err);
         }
         Ok(())
     }
 
     /// Remove any approval for one message (the message drops back to
-    /// Translated). Saved immediately, like [`Self::approve`]; revoking
-    /// a message that was never approved is a no-op success.
+    /// Translated — or to Missing when its text is identical to the
+    /// source). Saved immediately, like [`Self::approve`]; revoking a
+    /// message that was never approved is a no-op success. Revoking the
+    /// last approval of a catalog deletes its approvals JSON file.
     pub fn revoke_approval(
         &mut self,
         target_locale: &str,
@@ -936,15 +997,47 @@ impl Project {
             relative_path: rel.to_path_buf(),
             entry_key: key.clone(),
         };
-        let was_dirty = self.state.is_dirty();
-        let Some(previous) = self.state.remove_approval(&approval_key) else {
+        let file_key = (target_locale.to_string(), rel.to_path_buf());
+        let was_dirty = self.approvals_dirty.contains(&file_key);
+        let Some(previous) = self.approvals.remove(&approval_key) else {
             return Ok(());
         };
-        if let Err(err) = self.state.save(&self.root) {
-            self.state.restore_approval(approval_key, Some(previous));
-            self.state.set_dirty(was_dirty);
+        self.approvals_dirty.insert(file_key.clone());
+        if let Err(err) = self.save_approval_file(target_locale, rel) {
+            self.approvals.insert(approval_key, previous);
+            if was_dirty {
+                self.approvals_dirty.insert(file_key);
+            } else {
+                self.approvals_dirty.remove(&file_key);
+            }
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// Write the approvals JSON file for one (locale, catalog) from the
+    /// in-memory records, clearing its dirty marker on success. A
+    /// missing catalog file makes this a no-op (records for it stay in
+    /// memory and dirty).
+    fn save_approval_file(&mut self, target_locale: &str, rel: &Path) -> Result<(), ProjectError> {
+        let Some(catalog_path) = self.file_for(target_locale, rel).map(|f| f.path.clone()) else {
+            return Ok(());
+        };
+        let approvals: BTreeMap<String, crate::metadata::ApprovalRecord> = self
+            .approvals
+            .iter()
+            .filter(|(k, _)| k.locale == target_locale && k.relative_path == rel)
+            .map(|(k, record)| (k.entry_key.to_string(), *record))
+            .collect();
+        crate::metadata::save_approvals_for(
+            &catalog_path,
+            target_locale,
+            rel,
+            &self.source_locale,
+            &approvals,
+        )?;
+        self.approvals_dirty
+            .remove(&(target_locale.to_string(), rel.to_path_buf()));
         Ok(())
     }
 
@@ -1373,6 +1466,7 @@ impl Project {
                 }
             }
         }
+        let mut failed_catalogs: BTreeSet<(String, PathBuf)> = BTreeSet::new();
         for (code, rel) in targets {
             match self.save_file(&code, &rel) {
                 Ok(()) => {
@@ -1380,13 +1474,17 @@ impl Project {
                         report.saved.push(file.path.clone());
                     }
                 }
-                Err(ProjectError::Conflict(path)) => report.problems.push(SaveProblem {
-                    path,
-                    message: "Changed on disk since it was opened; reload before saving."
-                        .to_string(),
-                    conflict: true,
-                }),
+                Err(ProjectError::Conflict(path)) => {
+                    failed_catalogs.insert((code, rel));
+                    report.problems.push(SaveProblem {
+                        path,
+                        message: "Changed on disk since it was opened; reload before saving."
+                            .to_string(),
+                        conflict: true,
+                    });
+                }
                 Err(err) => {
+                    failed_catalogs.insert((code.clone(), rel.clone()));
                     let path = self
                         .file_for(&code, &rel)
                         .map(|f| f.path.clone())
@@ -1399,16 +1497,37 @@ impl Project {
                 }
             }
         }
-        // Persist approval/seed metadata alongside the catalogs so both
-        // halves of the project reach disk together. A failure here is
-        // reported like a file failure (the metadata stays dirty and a
-        // retry is possible); it never silently drops approvals.
+        // Persist seed + approval metadata alongside the catalogs so
+        // both halves of the project reach disk together. Approval
+        // files whose catalog failed to save are skipped (left dirty
+        // for a retry) so an approval never lands on disk covering
+        // text that didn't. Failures are reported like file failures;
+        // metadata is never silently dropped.
         if self.state.is_dirty() {
             match self.state.save(&self.root) {
                 Ok(()) => report.metadata_saved = true,
                 Err(err) => report.problems.push(SaveProblem {
                     path: crate::metadata::state_path(&self.root),
-                    message: format!("Could not save approval metadata: {err}"),
+                    message: format!("Could not save seed metadata: {err}"),
+                    conflict: false,
+                }),
+            }
+        }
+        let dirty_approvals: Vec<(String, PathBuf)> =
+            self.approvals_dirty.iter().cloned().collect();
+        for (code, rel) in dirty_approvals {
+            if failed_catalogs.contains(&(code.clone(), rel.clone())) {
+                continue;
+            }
+            let path = self
+                .file_for(&code, &rel)
+                .map(|f| crate::metadata::approvals_path_for_catalog(&f.path))
+                .unwrap_or_else(|| rel.clone());
+            match self.save_approval_file(&code, &rel) {
+                Ok(()) => report.metadata_saved = true,
+                Err(err) => report.problems.push(SaveProblem {
+                    path,
+                    message: format!("Could not save approvals metadata: {err}"),
                     conflict: false,
                 }),
             }

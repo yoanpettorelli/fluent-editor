@@ -444,9 +444,10 @@ fn approval_persists_separately_from_catalog_across_reopen() {
         .unwrap();
     // The catalog itself is untouched by approval…
     assert_eq!(tmp.read("locales/fr/app.ftl"), catalog_before);
-    // …the record lives in the separate metadata file.
-    let state = tmp.read(".fluent-editor/state.tsv");
-    assert!(state.contains("A\tfr\tapp.ftl\thello"), "{state}");
+    // …the record lives in the sibling per-catalog JSON file.
+    let json = tmp.read("locales/fr/app.approvals.json");
+    assert!(json.contains("\"hello\""), "{json}");
+    assert!(json.contains("\"translation_hash\""), "{json}");
     assert!(!project.is_dirty(), "approval was saved immediately");
 
     let reopened = Project::open(&tmp.0).unwrap();
@@ -956,6 +957,179 @@ fn editing_approved_translation_to_source_text_needs_review_then_missing() {
     assert_eq!(
         status_of(&project, "fr", "app.ftl", "hello"),
         TranslationStatus::Missing
+    );
+}
+
+#[test]
+fn approvals_are_written_per_language_and_catalog_as_git_friendly_json() {
+    let tmp = TempDir::new("approvals-json");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\nbye = Bye\n");
+    tmp.write("locales/en-US/browser/menu.ftl", "file = File\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\nbye = Au revoir\n");
+    tmp.write("locales/fr/browser/menu.ftl", "file = Fichier\n");
+    tmp.write("locales/de/app.ftl", "hello = Hallo\nbye = Tschüss\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+
+    // Approve in non-sorted order across two catalogs and two locales.
+    project
+        .approve("fr", Path::new("app.ftl"), &EntryKey::message("hello"))
+        .unwrap();
+    project
+        .approve("fr", Path::new("app.ftl"), &EntryKey::message("bye"))
+        .unwrap();
+    project
+        .approve(
+            "fr",
+            Path::new("browser/menu.ftl"),
+            &EntryKey::message("file"),
+        )
+        .unwrap();
+    project
+        .approve("de", Path::new("app.ftl"), &EntryKey::message("hello"))
+        .unwrap();
+
+    // One JSON file per (language, catalog), next to its catalog.
+    let fr_app = tmp.read("locales/fr/app.approvals.json");
+    let fr_menu = tmp.read("locales/fr/browser/menu.approvals.json");
+    let de_app = tmp.read("locales/de/app.approvals.json");
+    assert!(fr_app.contains("\"locale\": \"fr\""), "{fr_app}");
+    assert!(fr_app.contains("\"catalog\": \"app.ftl\""), "{fr_app}");
+    assert!(fr_app.contains("\"source_locale\": \"en-US\""), "{fr_app}");
+    assert!(
+        fr_menu.contains("\"catalog\": \"browser/menu.ftl\""),
+        "{fr_menu}"
+    );
+    assert!(
+        !de_app.contains("bye"),
+        "de app approvals only for hello: {de_app}"
+    );
+    // No approvals file for the de menu catalog (never approved there).
+    assert!(
+        !tmp.0
+            .join("locales/de/browser/menu.approvals.json")
+            .exists()
+    );
+
+    // Deterministic and Git-friendly: sorted ids, trailing newline, no
+    // absolute paths or timestamps.
+    assert!(fr_app.ends_with("}\n"), "{fr_app}");
+    assert!(
+        fr_app.find("\"bye\"").unwrap() < fr_app.find("\"hello\"").unwrap(),
+        "ids sorted: {fr_app}"
+    );
+    assert!(
+        !fr_app.contains(tmp.0.to_string_lossy().as_ref()),
+        "{fr_app}"
+    );
+
+    // Hashes are 16-hex content fingerprints that change with text.
+    let hex: Vec<&str> = fr_app
+        .split('"')
+        .filter(|s| s.len() == 16 && s.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect();
+    assert_eq!(hex.len(), 4, "{fr_app}");
+
+    // Reopen restores approvals from JSON alone.
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "hello"),
+        TranslationStatus::Approved
+    );
+    assert_eq!(
+        status_of(&reopened, "fr", "browser/menu.ftl", "file"),
+        TranslationStatus::Approved
+    );
+}
+
+#[test]
+fn revoking_last_approval_deletes_the_json_file() {
+    let tmp = TempDir::new("approvals-json-revoke");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\nbye = Bye\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\nbye = Au revoir\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+    let json_path = tmp.0.join("locales/fr/app.approvals.json");
+
+    project
+        .approve("fr", rel, &EntryKey::message("hello"))
+        .unwrap();
+    project
+        .approve("fr", rel, &EntryKey::message("bye"))
+        .unwrap();
+    assert!(json_path.exists());
+
+    project
+        .revoke_approval("fr", rel, &EntryKey::message("hello"))
+        .unwrap();
+    assert!(json_path.exists(), "one approval remains");
+    assert!(
+        !tmp.read("locales/fr/app.approvals.json")
+            .contains("\"hello\"")
+    );
+
+    project
+        .revoke_approval("fr", rel, &EntryKey::message("bye"))
+        .unwrap();
+    assert!(!json_path.exists(), "empty approval set deletes the file");
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "bye"),
+        TranslationStatus::Translated
+    );
+}
+
+#[test]
+fn legacy_tsv_approvals_migrate_to_json() {
+    let tmp = TempDir::new("approvals-legacy");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+
+    // Compute the fingerprints the old TSV format would have stored.
+    let probe = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+    let key = EntryKey::message("hello");
+    let source = probe.source_file(rel).unwrap().get_entry(&key).unwrap();
+    let target = probe.file_for("fr", rel).unwrap().get_entry(&key).unwrap();
+    let target_hash = fluent_editor::metadata::entry_fingerprint(Some(target));
+    let source_hash = fluent_editor::metadata::entry_fingerprint(Some(source));
+    drop(probe);
+
+    tmp.write(
+        ".fluent-editor/state.tsv",
+        &format!("v1\tA\tfr\tapp.ftl\thello\t{target_hash:016x}\t{source_hash:016x}\n"),
+    );
+
+    // Migration happens in memory at open; a save writes JSON out.
+    let mut project = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Approved
+    );
+    let report = project.save_all();
+    assert!(report.is_clean(), "{:?}", report.problems);
+    assert!(report.metadata_saved);
+    let json = tmp.read("locales/fr/app.approvals.json");
+    assert!(json.contains("\"hello\""), "{json}");
+    assert!(json.contains(&format!("{target_hash:016x}")), "{json}");
+
+    // JSON alone (legacy line removed) still yields the approval.
+    tmp.write(".fluent-editor/state.tsv", "");
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "hello"),
+        TranslationStatus::Approved
+    );
+}
+
+#[test]
+fn malformed_approvals_json_is_ignored_not_fatal() {
+    let tmp = TempDir::new("approvals-json-malformed");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+    tmp.write("locales/fr/app.approvals.json", "{ this is not json !!!");
+    let project = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Translated
     );
 }
 
