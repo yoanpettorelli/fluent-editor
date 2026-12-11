@@ -163,17 +163,8 @@ pub struct FluentEditorApp {
 
 impl FluentEditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_project: Option<PathBuf>) -> Self {
-        // Follow the system light/dark preference (egui default), with a
-        // slightly airier spacing and the app accent as the selection color.
-        cc.egui_ctx.all_styles_mut(|style| {
-            // Quiet, compact desktop chrome: tighter spacing and button
-            // padding, softer (translucent) selection instead of a
-            // solid accent block.
-            style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-            style.spacing.button_padding = egui::vec2(7.0, 3.0);
-            style.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(36, 113, 214, 80);
-            style.visuals.selection.stroke.color = ACCENT;
-        });
+        // Flat light theme, Inter fonts and mockup spacing (design/).
+        super::theme::apply(&cc.egui_ctx);
 
         let mut app = Self {
             project: None,
