@@ -15,15 +15,15 @@
 //! it was loaded, so external edits are never silently clobbered. The
 //! actual text rendering lives in [`crate::catalog::render`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::catalog::{
-    CatalogFile, EntryKey, MessageStatus, PatternPart, RenderError, hash_text, render_file,
-    validate_entry,
+    CatalogFile, EntryKey, MessageStatus, PatternPart, RenderError, entry_parts, hash_text,
+    pattern_to_text, render_file, validate_entry,
 };
 
 /// Directories never descended into while discovering catalogs.
@@ -553,7 +553,28 @@ impl Project {
                     false,
                 ),
             };
-        let state = crate::metadata::StateStore::load(&root);
+        // Restore untranslated-seed bookkeeping so source copies made by
+        // scaffolding/syncing in an earlier session still count as
+        // Missing after a reopen. A seed is only honored while the
+        // target part text still equals the source text — stale records
+        // (external edits, crash between catalog and metadata writes)
+        // are dropped silently instead of masking real translations.
+        let mut state = crate::metadata::StateStore::load(&root);
+        let keep: BTreeSet<crate::metadata::SeedKey> = state
+            .seeds()
+            .iter()
+            .filter(|seed| seed_still_copied(&locales, &source_locale, seed))
+            .cloned()
+            .collect();
+        state.retain_seeds(&keep);
+        for seed in &keep {
+            if let Some(file) = locales
+                .get_mut(&seed.locale)
+                .and_then(|l| l.files.get_mut(&seed.relative_path))
+            {
+                file.mark_copied(&seed.entry_key, seed.part.clone());
+            }
+        }
         Ok(Self {
             root,
             locales_root,
@@ -911,6 +932,31 @@ impl Project {
             .collect()
     }
 
+    /// Reconcile persisted seed records for one target file with the
+    /// file's in-memory copied-parts set (the source of truth within a
+    /// session). Called after every operation that can create or clear
+    /// copies — scaffolding, syncing, editing — so the on-disk metadata
+    /// (written on save) matches what the catalogs will contain.
+    fn sync_seeds_from_file(&mut self, locale: &str, rel: &Path) {
+        if self.is_source_locale(locale) {
+            return;
+        }
+        let seeds: Vec<crate::metadata::SeedKey> = match self.file_for(locale, rel) {
+            Some(file) => file
+                .copied_entries()
+                .into_iter()
+                .map(|(entry_key, part)| crate::metadata::SeedKey {
+                    locale: locale.to_string(),
+                    relative_path: rel.to_path_buf(),
+                    entry_key,
+                    part,
+                })
+                .collect(),
+            None => return,
+        };
+        self.state.replace_seeds(locale, rel, seeds);
+    }
+
     /// Get (drawing from the source structure if absent) the target file
     /// for `rel` in `locale`, creating it in memory. It is written on the
     /// next save.
@@ -933,6 +979,9 @@ impl Project {
                 .expect("locale checked")
                 .files
                 .insert(rel.to_path_buf(), file);
+            // The scaffolded copies start untranslated — persist that so
+            // they still do after a reopen. (Source locale never seeds.)
+            self.sync_seeds_from_file(locale, rel);
         }
         Ok(self
             .locales
@@ -962,14 +1011,22 @@ impl Project {
             self.ensure_target_file(target_locale, rel)
                 .map_err(|e| e.to_string())?;
         }
-        let file = self
-            .locales
-            .get_mut(target_locale)
-            .ok_or_else(|| format!("Unknown locale {target_locale}"))?
-            .files
-            .get_mut(rel)
-            .ok_or_else(|| format!("Unknown catalog {}", rel.display()))?;
-        file.apply_pattern_texts_from(source_entry.as_ref(), &source_order, key, part_texts)
+        let result = {
+            let file = self
+                .locales
+                .get_mut(target_locale)
+                .ok_or_else(|| format!("Unknown locale {target_locale}"))?
+                .files
+                .get_mut(rel)
+                .ok_or_else(|| format!("Unknown catalog {}", rel.display()))?;
+            file.apply_pattern_texts_from(source_entry.as_ref(), &source_order, key, part_texts)
+        };
+        if result.is_ok() {
+            // Edited parts stop being untranslated copies; keep the
+            // persisted seeds in step (written on the next save).
+            self.sync_seeds_from_file(target_locale, rel);
+        }
+        result
     }
 
     /// Add any missing messages (copied from the source, marked as
@@ -979,8 +1036,19 @@ impl Project {
             .source_file(rel)
             .cloned()
             .ok_or_else(|| ProjectError::UnknownFile(rel.to_path_buf()))?;
-        let file = self.ensure_target_file(target_locale, rel)?;
-        Ok(file.sync_from(&source_file))
+        let added = {
+            let file = self.ensure_target_file(target_locale, rel)?;
+            file.sync_from(&source_file)
+        };
+        self.sync_seeds_from_file(target_locale, rel);
+        // Syncing is a deliberate, button-level action: persist the seed
+        // bookkeeping right away (best effort — a failure leaves the
+        // metadata dirty for the next Save all, and load-time pruning
+        // drops seeds whose text no longer equals the source anyway).
+        if self.state.is_dirty() {
+            let _ = self.state.save(&self.root);
+        }
+        Ok(added)
     }
 
     /// Create a brand-new locale from the source catalog structure:
@@ -1015,6 +1083,33 @@ impl Project {
         })();
         if let Err(err) = result {
             // Best-effort cleanup so a failed creation leaves no half locale.
+            for path in &created_files {
+                let _ = fs::remove_file(path);
+            }
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+        // Record every copied part as an untranslated seed and persist
+        // the metadata together with the new catalogs: a brand-new
+        // language must start (and stay, across reopens) 0% translated.
+        let was_dirty = self.state.is_dirty();
+        for (rel, file) in &files {
+            for (entry_key, part) in file.copied_entries() {
+                self.state.add_seed(crate::metadata::SeedKey {
+                    locale: code.clone(),
+                    relative_path: rel.clone(),
+                    entry_key,
+                    part,
+                });
+            }
+        }
+        if let Err(err) = self.state.save(&self.root) {
+            // Roll back the seed records and the half-created locale.
+            for rel in files.keys() {
+                self.state
+                    .replace_seeds(&code, rel, Vec::<crate::metadata::SeedKey>::new());
+            }
+            self.state.set_dirty(was_dirty);
             for path in &created_files {
                 let _ = fs::remove_file(path);
             }
@@ -1111,6 +1206,32 @@ impl Project {
             }
         }
         report
+    }
+}
+
+/// A persisted seed is still valid only while that exact part of the
+/// target entry still holds the source text (canonical comparison).
+fn seed_still_copied(
+    locales: &BTreeMap<String, LocaleCatalog>,
+    source_locale: &str,
+    seed: &crate::metadata::SeedKey,
+) -> bool {
+    if seed.locale == source_locale || seed.entry_key.is_term() {
+        return false;
+    }
+    let part_text = |locale: &str| -> Option<String> {
+        let file = locales.get(locale)?.files.get(&seed.relative_path)?;
+        let entry = file.get_entry(&seed.entry_key)?;
+        entry_parts(entry)
+            .into_iter()
+            .find(|(part, _)| *part == seed.part)
+            .map(|(_, pattern)| pattern_to_text(pattern))
+    };
+    match (part_text(source_locale), part_text(&seed.locale)) {
+        (Some(source_text), Some(target_text)) => {
+            !source_text.is_empty() && source_text == target_text
+        }
+        _ => false,
     }
 }
 

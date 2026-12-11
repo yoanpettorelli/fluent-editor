@@ -16,10 +16,10 @@
 //! than failing the open, and missing files simply mean "no preference /
 //! no records yet".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::catalog::{AstEntry, EntryKey, entry_parts, pattern_to_text};
+use crate::catalog::{AstEntry, EntryKey, PatternPart, entry_parts, pattern_to_text};
 use crate::project::{ProjectError, atomic_write};
 
 /// Directory (at the project root) holding all editor metadata.
@@ -156,6 +156,30 @@ pub struct ApprovalRecord {
     pub source_hash: u64,
 }
 
+/// Identity of one untranslated seed: a part of one message that still
+/// holds a copy of the source text (created by scaffolding a new
+/// language or syncing a file). Persisted so freshly created languages
+/// keep counting as untranslated after a save/reopen cycle — the copied
+/// tracking in `CatalogFile` alone is session-only.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SeedKey {
+    pub locale: String,
+    pub relative_path: PathBuf,
+    pub entry_key: EntryKey,
+    pub part: PatternPart,
+}
+
+fn part_from_label(label: &str) -> Option<PatternPart> {
+    if label == "value" {
+        Some(PatternPart::Value)
+    } else {
+        label
+            .strip_prefix('.')
+            .filter(|name| !name.is_empty())
+            .map(|name| PatternPart::Attribute(name.to_string()))
+    }
+}
+
 fn path_field(path: &Path) -> String {
     escape_field(&path.to_string_lossy().replace('\\', "/"))
 }
@@ -164,13 +188,14 @@ fn path_from_field(field: &str) -> PathBuf {
     PathBuf::from(unescape_field(field))
 }
 
-/// Approval records for a project, persisted in `state.tsv`.
+/// Approval and seed records for a project, persisted in `state.tsv`.
 ///
 /// On-disk format, one record per line, tab-separated, fields escaped
 /// with [`escape_field`]:
 ///
 /// ```text
 /// v1<TAB>A<TAB>{locale}<TAB>{relative/path.ftl}<TAB>{entry-key}<TAB>{target_hash:016x}<TAB>{source_hash:016x}
+/// v1<TAB>U<TAB>{locale}<TAB>{relative/path.ftl}<TAB>{entry-key}<TAB>{part-label}
 /// ```
 ///
 /// Loading is lenient: a missing file means no records, and malformed
@@ -180,6 +205,7 @@ fn path_from_field(field: &str) -> PathBuf {
 #[derive(Clone, Debug, Default)]
 pub struct StateStore {
     approvals: BTreeMap<ApprovalKey, ApprovalRecord>,
+    seeds: BTreeSet<SeedKey>,
     dirty: bool,
 }
 
@@ -192,26 +218,42 @@ impl StateStore {
         };
         for line in text.lines() {
             let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() != 7 || fields[0] != "v1" || fields[1] != "A" {
+            if fields.first() != Some(&"v1") {
                 continue;
             }
-            let (Ok(target_hash), Ok(source_hash)) = (
-                u64::from_str_radix(fields[5], 16),
-                u64::from_str_radix(fields[6], 16),
-            ) else {
-                continue;
-            };
-            store.approvals.insert(
-                ApprovalKey {
-                    locale: unescape_field(fields[2]),
-                    relative_path: path_from_field(fields[3]),
-                    entry_key: EntryKey::parse(&unescape_field(fields[4])),
-                },
-                ApprovalRecord {
-                    target_hash,
-                    source_hash,
-                },
-            );
+            match fields.get(1).copied() {
+                Some("A") if fields.len() == 7 => {
+                    let (Ok(target_hash), Ok(source_hash)) = (
+                        u64::from_str_radix(fields[5], 16),
+                        u64::from_str_radix(fields[6], 16),
+                    ) else {
+                        continue;
+                    };
+                    store.approvals.insert(
+                        ApprovalKey {
+                            locale: unescape_field(fields[2]),
+                            relative_path: path_from_field(fields[3]),
+                            entry_key: EntryKey::parse(&unescape_field(fields[4])),
+                        },
+                        ApprovalRecord {
+                            target_hash,
+                            source_hash,
+                        },
+                    );
+                }
+                Some("U") if fields.len() == 6 => {
+                    let Some(part) = part_from_label(&unescape_field(fields[5])) else {
+                        continue;
+                    };
+                    store.seeds.insert(SeedKey {
+                        locale: unescape_field(fields[2]),
+                        relative_path: path_from_field(fields[3]),
+                        entry_key: EntryKey::parse(&unescape_field(fields[4])),
+                        part,
+                    });
+                }
+                _ => continue,
+            }
         }
         store
     }
@@ -227,6 +269,15 @@ impl StateStore {
                 escape_field(&key.entry_key.to_string()),
                 record.target_hash,
                 record.source_hash,
+            ));
+        }
+        for seed in &self.seeds {
+            out.push_str(&format!(
+                "v1\tU\t{}\t{}\t{}\t{}\n",
+                escape_field(&seed.locale),
+                path_field(&seed.relative_path),
+                escape_field(&seed.entry_key.to_string()),
+                escape_field(&seed.part.label()),
             ));
         }
         atomic_write(&state_path(root), &out)?;
@@ -280,6 +331,54 @@ impl StateStore {
     /// immediate save must not lose changes pending from before).
     pub(crate) fn set_dirty(&mut self, dirty: bool) {
         self.dirty = dirty;
+    }
+
+    /// Snapshot of all seed records (load-time reconciliation input).
+    pub fn seeds(&self) -> &BTreeSet<SeedKey> {
+        &self.seeds
+    }
+
+    /// Record one untranslated seed. Returns whether it was new.
+    pub fn add_seed(&mut self, seed: SeedKey) -> bool {
+        if self.seeds.insert(seed) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replace all seeds for one (locale, file) with `seeds` — the exact
+    /// reconciliation used after catalog edits, which add/remove copied
+    /// parts in memory. Marks dirty only when the set actually changes.
+    pub fn replace_seeds(
+        &mut self,
+        locale: &str,
+        relative_path: &Path,
+        seeds: impl IntoIterator<Item = SeedKey>,
+    ) -> bool {
+        let new: BTreeSet<SeedKey> = seeds.into_iter().collect();
+        let old: BTreeSet<SeedKey> = self
+            .seeds
+            .iter()
+            .filter(|s| s.locale == locale && s.relative_path == relative_path)
+            .cloned()
+            .collect();
+        if old == new {
+            return false;
+        }
+        self.seeds
+            .retain(|s| !(s.locale == locale && s.relative_path == relative_path));
+        self.seeds.extend(new);
+        self.dirty = true;
+        true
+    }
+
+    /// Keep only the given seeds (load-time cleanup of stale records).
+    /// Does not touch the dirty flag: cleanup is reconciled silently and
+    /// reaches disk on the next metadata save for any reason.
+    pub(crate) fn retain_seeds(&mut self, keep: &BTreeSet<SeedKey>) {
+        self.seeds.retain(|seed| keep.contains(seed));
     }
 }
 
@@ -335,6 +434,24 @@ mod tests {
 
         let loaded = StateStore::load(&root);
         assert_eq!(loaded.approval(&key), Some(&record));
+
+        // Seeds round-trip too, including attribute parts.
+        let seed = SeedKey {
+            locale: "fr".to_string(),
+            relative_path: PathBuf::from("app.ftl"),
+            entry_key: EntryKey::message("msg"),
+            part: PatternPart::Attribute("title".to_string()),
+        };
+        let mut with_seed = StateStore::load(&root);
+        assert!(with_seed.add_seed(seed.clone()));
+        assert!(!with_seed.add_seed(seed.clone()), "duplicate is no change");
+        with_seed.save(&root).unwrap();
+        let mut loaded = StateStore::load(&root);
+        assert!(loaded.seeds().contains(&seed), "{:?}", loaded.seeds());
+        // Replacing with the same set is not a change.
+        assert!(!loaded.replace_seeds("fr", Path::new("app.ftl"), [seed.clone()]));
+        assert!(loaded.replace_seeds("fr", Path::new("app.ftl"), std::iter::empty::<SeedKey>()));
+        assert!(loaded.is_dirty());
 
         // Appending garbage lines must not break loading.
         let path = state_path(&root);

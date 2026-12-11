@@ -462,6 +462,20 @@ impl CatalogFile {
             .collect()
     }
 
+    /// All (entry, part) pairs still holding untranslated source copies,
+    /// in sorted order. Used to persist seed bookkeeping across sessions
+    /// (see `crate::metadata`) so copies stay "untranslated" after a
+    /// reopen instead of silently counting as translated.
+    pub fn copied_entries(&self) -> Vec<(EntryKey, PatternPart)> {
+        self.copied.iter().cloned().collect()
+    }
+
+    /// Mark one part as an untranslated source copy (restoring seed
+    /// state loaded from metadata at project open).
+    pub fn mark_copied(&mut self, key: &EntryKey, part: PatternPart) {
+        self.copied.insert((key.clone(), part));
+    }
+
     pub fn entries(&self) -> Vec<EntryRef<'_>> {
         self.resource
             .body

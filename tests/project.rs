@@ -576,6 +576,101 @@ fn dashboard_stats_per_locale_and_file() {
 }
 
 #[test]
+fn new_language_starts_untranslated_and_stays_that_way_after_reopen() {
+    let tmp = TempDir::new("create-untranslated");
+    tmp.write(
+        "locales/en-US/app.ftl",
+        "hello = Hello { $name }\nbye = Bye\n-brand-name = Aurora\n",
+    );
+    let mut project = Project::open(&tmp.0).unwrap();
+    project.create_language("fr").unwrap();
+
+    // The scaffolded catalogs contain the source text…
+    assert!(tmp.read("locales/fr/app.ftl").contains("hello = Hello"));
+    // …but count as fully untranslated, in this session…
+    let progress = project.progress("fr", None);
+    assert_eq!(progress.total, 2);
+    assert_eq!(progress.translated, 0);
+    assert_eq!(progress.missing, 2);
+    assert!(!project.is_dirty(), "creation committed catalogs + seeds");
+    // …with the seed records persisted outside the catalogs.
+    let state = tmp.read(".fluent-editor/state.tsv");
+    assert!(state.contains("U\tfr\tapp.ftl\thello\tvalue"), "{state}");
+
+    // …and after a save/reopen cycle (the regression this guards: the
+    // in-memory copied tracking used to be lost on reload, making a
+    // fresh language suddenly report 100% translated).
+    let report = project.save_all();
+    assert!(report.is_clean(), "{:?}", report.problems);
+    let reopened = Project::open(&tmp.0).unwrap();
+    let progress = reopened.progress("fr", None);
+    assert_eq!(progress.translated, 0, "{progress:?}");
+    assert_eq!(progress.missing, 2);
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "hello"),
+        TranslationStatus::Missing
+    );
+}
+
+#[test]
+fn translating_one_entry_of_new_language_survives_reopen() {
+    let tmp = TempDir::new("create-then-translate");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\nbye = Bye\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    project.create_language("fr").unwrap();
+    project
+        .apply_edit(
+            "fr",
+            Path::new("app.ftl"),
+            &EntryKey::message("hello"),
+            &value_part("Bonjour"),
+        )
+        .unwrap();
+    let report = project.save_all();
+    assert!(report.is_clean(), "{:?}", report.problems);
+
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "hello"),
+        TranslationStatus::Translated
+    );
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "bye"),
+        TranslationStatus::Missing
+    );
+    let progress = reopened.progress("fr", None);
+    assert_eq!(progress.translated, 1);
+    assert_eq!(progress.missing, 1);
+}
+
+#[test]
+fn synced_copies_stay_missing_after_reopen_and_stale_seeds_expire() {
+    let tmp = TempDir::new("sync-seeds");
+    tmp.write("locales/en-US/app.ftl", "first = First\nsecond = Second\n");
+    tmp.write("locales/fr/app.ftl", "first = Premier\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let added = project.sync_file("fr", Path::new("app.ftl")).unwrap();
+    assert_eq!(added, 1);
+    let report = project.save_all();
+    assert!(report.is_clean(), "{:?}", report.problems);
+
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "second"),
+        TranslationStatus::Missing
+    );
+
+    // If the copied text is later edited outside the editor, the stale
+    // seed must not mask the real translation on the next open.
+    tmp.write("locales/fr/app.ftl", "first = Premier\nsecond = Deuxième\n");
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "second"),
+        TranslationStatus::Translated
+    );
+}
+
+#[test]
 fn switching_source_locale_reworks_progress() {
     let tmp = TempDir::new("source-switch");
     tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
