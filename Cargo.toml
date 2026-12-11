@@ -32,3 +32,9 @@ eframe = { version = "0.38", default-features = false, features = [
 fluent-syntax = "0.12"
 # Native directory picker dialogs.
 rfd = "0.15"
+# Optional screenshot support (docs): FLUENT_EDITOR_SCREENSHOT=<path.png> cargo run --features screenshot -- --project <dir>
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[features]
+default = []
+screenshot = ["eframe/__screenshot", "dep:image"]

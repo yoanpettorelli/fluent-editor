@@ -1105,6 +1105,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "fluent-syntax",
+ "image",
  "rfd",
 ]
 

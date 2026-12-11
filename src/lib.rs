@@ -7,3 +7,6 @@
 
 pub mod catalog;
 pub mod project;
+
+/// Crate version, for `--version` and diagnostics.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
