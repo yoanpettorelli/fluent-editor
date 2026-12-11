@@ -517,10 +517,10 @@ impl Project {
     pub fn progress(&self, target_locale: &str, only_rel: Option<&Path>) -> Progress {
         let mut progress = Progress::default();
         for (rel, source_file) in &self.source_catalog().files {
-            if let Some(only) = only_rel {
-                if rel != only {
-                    continue;
-                }
+            if let Some(only) = only_rel
+                && rel != only
+            {
+                continue;
             }
             for entry in source_file.entries() {
                 if entry.key.is_term() {
@@ -670,13 +670,13 @@ impl Project {
         if !file.is_dirty() {
             return Ok(());
         }
-        if file.existed_on_disk {
-            if let Some(expected_hash) = file.on_disk_hash {
-                match fs::read_to_string(&file.path) {
-                    Ok(current) if hash_text(&current) == expected_hash => {}
-                    Ok(_) => return Err(ProjectError::Conflict(file.path.clone())),
-                    Err(_) => return Err(ProjectError::Conflict(file.path.clone())),
-                }
+        if file.existed_on_disk
+            && let Some(expected_hash) = file.on_disk_hash
+        {
+            match fs::read_to_string(&file.path) {
+                Ok(current) if hash_text(&current) == expected_hash => {}
+                Ok(_) => return Err(ProjectError::Conflict(file.path.clone())),
+                Err(_) => return Err(ProjectError::Conflict(file.path.clone())),
             }
         }
         let rendered = render_file(file)?;
