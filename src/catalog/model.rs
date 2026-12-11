@@ -181,6 +181,65 @@ pub fn hash_text(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// True when the error position is the 4th `#` of a `####` resource-comment
+/// line. fluent-syntax 0.12's full parser expects the space after the 3rd
+/// `#`, so standard `####` headers (common in real catalogs) are reported
+/// as errors and bagged as `Junk`. Those are not real problems: the header
+/// is normalized to a `ResourceComment` entry and the diagnostic dropped.
+/// Surgical saving still preserves the original `####` lines verbatim;
+/// only canonical serialization of brand-new files rewrites them as `###`.
+fn is_resource_comment_error(text: &str, pos: usize) -> bool {
+    let Some(prefix) = text.get(..pos.min(text.len())) else {
+        return false;
+    };
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    pos == line_start + 3 && text[line_start..].starts_with("####")
+}
+
+fn resource_comment_lines(content: &str) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with("####") {
+            return None;
+        }
+        let text = line.trim_start_matches('#');
+        lines.push(text.strip_prefix(' ').unwrap_or(text).to_string());
+    }
+    if lines.is_empty() { None } else { Some(lines) }
+}
+
+/// Parse FTL text, normalizing `####` resource headers (see above) into
+/// `ResourceComment` entries and dropping their spurious diagnostics.
+pub(crate) fn parse_ftl(text: &str) -> (AstResource, Vec<ParseDiagnostic>) {
+    let (mut resource, raw_errors) = match fluent_syntax::parser::parse(text.to_string()) {
+        Ok(resource) => (resource, Vec::new()),
+        Err(pair) => pair,
+    };
+    let mut errors = Vec::new();
+    for e in &raw_errors {
+        if is_resource_comment_error(text, e.pos.start) {
+            continue;
+        }
+        let (line, column) = line_col(text, e.pos.start);
+        errors.push(ParseDiagnostic {
+            message: e.kind.to_string(),
+            line,
+            column,
+        });
+    }
+    for entry in &mut resource.body {
+        if let ast::Entry::Junk { content } = entry
+            && let Some(lines) = resource_comment_lines(content)
+        {
+            *entry = ast::Entry::ResourceComment(ast::Comment { content: lines });
+        }
+    }
+    (resource, errors)
+}
+
 fn line_col(text: &str, byte_pos: usize) -> (usize, usize) {
     let pos = byte_pos.min(text.len());
     let prefix = text.get(..pos).unwrap_or(text);
@@ -318,23 +377,7 @@ impl CatalogFile {
     /// Parse `text` (already read from `path`) into a catalog file.
     pub fn parse_text(relative_path: PathBuf, path: PathBuf, text: &str) -> Self {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let (resource, errors) = match fluent_syntax::parser::parse(text.to_string()) {
-            Ok(resource) => (resource, Vec::new()),
-            Err((resource, parser_errors)) => {
-                let errors = parser_errors
-                    .iter()
-                    .map(|e| {
-                        let (line, column) = line_col(text, e.pos.start);
-                        ParseDiagnostic {
-                            message: e.kind.to_string(),
-                            line,
-                            column,
-                        }
-                    })
-                    .collect();
-                (resource, errors)
-            }
-        };
+        let (resource, errors) = parse_ftl(text);
         let loaded_keys: Vec<EntryKey> = resource.body.iter().filter_map(entry_key).collect();
         Self {
             relative_path,
@@ -360,11 +403,11 @@ impl CatalogFile {
             if matches!(entry, ast::Entry::Junk { .. }) {
                 continue;
             }
-            if let Some(key) = entry_key(entry) {
-                if key.kind == EntryKind::Message {
-                    for (part, _) in entry_parts(entry) {
-                        copied.insert((key.clone(), part));
-                    }
+            if let Some(key) = entry_key(entry)
+                && key.kind == EntryKind::Message
+            {
+                for (part, _) in entry_parts(entry) {
+                    copied.insert((key.clone(), part));
                 }
             }
             // Standalone/group/resource comments carry over as-is.
@@ -492,13 +535,12 @@ impl CatalogFile {
         // Insert before the first existing entry that follows in source order.
         let mut insert_at = self.resource.body.len();
         for (index, entry) in self.resource.body.iter().enumerate() {
-            if let Some(existing) = entry_key(entry) {
-                if let Some(existing_pos) = source_order.iter().position(|k| *k == existing) {
-                    if existing_pos > source_pos {
-                        insert_at = index;
-                        break;
-                    }
-                }
+            if let Some(existing) = entry_key(entry)
+                && let Some(existing_pos) = source_order.iter().position(|k| *k == existing)
+                && existing_pos > source_pos
+            {
+                insert_at = index;
+                break;
             }
         }
         self.resource.body.insert(insert_at, source_entry.clone());
@@ -593,7 +635,7 @@ impl CatalogFile {
     pub fn sync_from(&mut self, source: &CatalogFile) -> usize {
         let source_order = source.entry_keys();
         let mut added = 0;
-        for source_entry in source.resource.body.iter().cloned().collect::<Vec<_>>() {
+        for source_entry in source.resource.body.clone() {
             let Some(key) = entry_key(&source_entry) else {
                 continue;
             };
@@ -793,6 +835,19 @@ mod tests {
         assert_eq!(file.parse_errors.len(), 1);
         assert_eq!(file.parse_errors[0].line, 3);
         assert!(matches!(file.resource.body[1], ast::Entry::Junk { .. }));
+    }
+
+    #[test]
+    fn resource_comment_header_is_not_an_error() {
+        // fluent-syntax 0.12 bags `####` resource headers as junk; we
+        // normalize them to ResourceComment entries with no diagnostics.
+        let file = parse("#### Sample catalog header\n\nhello = Hello\n");
+        assert!(file.parse_errors.is_empty(), "{:?}", file.parse_errors);
+        assert!(matches!(
+            file.resource.body[0],
+            ast::Entry::ResourceComment(_)
+        ));
+        assert_eq!(file.entry_keys(), vec![EntryKey::message("hello")]);
     }
 
     #[test]

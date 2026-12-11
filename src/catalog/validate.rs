@@ -337,7 +337,7 @@ fn validate_pattern_pair(
     source: &AstPattern,
     target: &AstPattern,
     target_locale: &str,
-    target_is_source: bool,
+    suppress_identical_warning: bool,
     issues: &mut Vec<ValidationIssue>,
 ) {
     let label = label_prefix(part);
@@ -367,25 +367,26 @@ fn validate_pattern_pair(
         }
         let source_pluralish = src_sel.keys.iter().any(|k| is_plural_category(k));
         let target_pluralish = tgt_sel.keys.iter().any(|k| is_plural_category(k));
-        if source_pluralish && target_pluralish {
-            if let Some(expected) = expected_plural_categories(target_locale) {
-                let missing: Vec<&str> = expected
-                    .iter()
-                    .copied()
-                    .filter(|cat| !tgt_sel.keys.iter().any(|k| k == cat))
-                    .collect();
-                if !missing.is_empty() {
-                    let rendered: Vec<String> = missing.iter().map(|c| format!("[{c}]")).collect();
-                    issues.push(ValidationIssue::warning(format!(
-                        "{label}missing plural variant{} for locale {target_locale} (expected: {})",
-                        if missing.len() == 1 {
-                            String::new()
-                        } else {
-                            "s".to_string()
-                        },
-                        rendered.join(", ")
-                    )));
-                }
+        if source_pluralish
+            && target_pluralish
+            && let Some(expected) = expected_plural_categories(target_locale)
+        {
+            let missing: Vec<&str> = expected
+                .iter()
+                .copied()
+                .filter(|cat| !tgt_sel.keys.iter().any(|k| k == cat))
+                .collect();
+            if !missing.is_empty() {
+                let rendered: Vec<String> = missing.iter().map(|c| format!("[{c}]")).collect();
+                issues.push(ValidationIssue::warning(format!(
+                    "{label}missing plural variant{} for locale {target_locale} (expected: {})",
+                    if missing.len() == 1 {
+                        String::new()
+                    } else {
+                        "s".to_string()
+                    },
+                    rendered.join(", ")
+                )));
             }
         }
     }
@@ -438,7 +439,7 @@ fn validate_pattern_pair(
         )));
     }
 
-    if !target_is_source
+    if !suppress_identical_warning
         && !pattern_is_empty(target)
         && pattern_to_text(source) == pattern_to_text(target)
     {
@@ -456,6 +457,7 @@ pub fn validate_pattern_text(
     text: &str,
     target_locale: &str,
     target_is_source: bool,
+    is_term: bool,
 ) -> Vec<ValidationIssue> {
     let label = label_prefix(part);
     let parsed = match text_to_pattern(text) {
@@ -481,7 +483,7 @@ pub fn validate_pattern_text(
             source_pattern,
             &parsed,
             target_locale,
-            target_is_source,
+            target_is_source || is_term,
             &mut issues,
         ),
         None => {
@@ -584,7 +586,7 @@ pub fn validate_entry(
                             source_pattern,
                             target_pattern,
                             target_locale,
-                            target_is_source,
+                            target_is_source || is_term,
                             &mut issues,
                         );
                     }
@@ -682,16 +684,16 @@ mod tests {
             "items = { $count ->\n    [one] Un article\n   *[other] { $count } articles\n}\n",
             "items",
         );
-        if let ast::Entry::Message(m) = &mut tgt {
-            if let Some(ast::Pattern { elements }) = &mut m.value {
-                for el in elements.iter_mut() {
-                    if let ast::PatternElement::Placeable {
-                        expression: ast::Expression::Select { variants, .. },
-                    } = el
-                    {
-                        for variant in variants.iter_mut() {
-                            variant.default = false;
-                        }
+        if let ast::Entry::Message(m) = &mut tgt
+            && let Some(ast::Pattern { elements }) = &mut m.value
+        {
+            for el in elements.iter_mut() {
+                if let ast::PatternElement::Placeable {
+                    expression: ast::Expression::Select { variants, .. },
+                } = el
+                {
+                    for variant in variants.iter_mut() {
+                        variant.default = false;
                     }
                 }
             }
@@ -771,6 +773,20 @@ mod tests {
     }
 
     #[test]
+    fn identical_term_does_not_warn() {
+        let src_file = CatalogFile::parse_text(
+            PathBuf::from("app.ftl"),
+            PathBuf::from("app.ftl"),
+            "-brand-name = Aurora\n",
+        );
+        let key = crate::catalog::model::EntryKey::term("brand-name");
+        let src = src_file.get_entry(&key).unwrap();
+        let v = validate_entry(Some(src), Some(src), &[], "fr", false);
+        assert_eq!(v.status, MessageStatus::Complete);
+        assert!(v.issues.is_empty(), "{:?}", v.issues);
+    }
+
+    #[test]
     fn copied_parts_report_missing() {
         let src = entry("ok = OK\n", "ok");
         let tgt = entry("ok = OK\n", "ok");
@@ -781,8 +797,14 @@ mod tests {
     #[test]
     fn draft_syntax_error_is_reported() {
         let src = text_to_pattern("Hello { $name }").unwrap();
-        let issues =
-            validate_pattern_text(&PatternPart::Value, Some(&src), "{ $name ", "fr", false);
+        let issues = validate_pattern_text(
+            &PatternPart::Value,
+            Some(&src),
+            "{ $name ",
+            "fr",
+            false,
+            false,
+        );
         assert_eq!(issues.len(), 1);
         assert!(matches!(issues[0].severity, Severity::Error));
     }

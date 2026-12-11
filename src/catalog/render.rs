@@ -309,10 +309,8 @@ fn render_surgical(file: &CatalogFile) -> Result<String, RenderError> {
     }
 
     let mut text = out.join(newline);
-    if ends_with_newline || !eof_blocks.is_empty() {
-        if !text.is_empty() {
-            text.push_str(newline);
-        }
+    if (ends_with_newline || !eof_blocks.is_empty()) && !text.is_empty() {
+        text.push_str(newline);
     }
     verify(file, &text)?;
     Ok(text)
@@ -322,10 +320,7 @@ fn render_surgical(file: &CatalogFile) -> Result<String, RenderError> {
 /// same entry keys in the same order, same per-part pattern text, same
 /// junk contents, and no new parse errors compared with the original.
 fn verify(file: &CatalogFile, rendered: &str) -> Result<(), RenderError> {
-    let (resource, errors) = match fluent_syntax::parser::parse(rendered.to_string()) {
-        Ok(resource) => (resource, Vec::new()),
-        Err((resource, errors)) => (resource, errors),
-    };
+    let (resource, errors) = crate::catalog::model::parse_ftl(rendered);
     if errors.len() > file.parse_errors.len() {
         return Err(RenderError::VerificationFailed(format!(
             "{}: rendering introduced {} new parse error(s): {}",
@@ -333,7 +328,7 @@ fn verify(file: &CatalogFile, rendered: &str) -> Result<(), RenderError> {
             errors.len() - file.parse_errors.len(),
             errors
                 .first()
-                .map(|e| e.kind.to_string())
+                .map(|e| e.message.clone())
                 .unwrap_or_default()
         )));
     }
@@ -436,7 +431,7 @@ mod tests {
         assert!(rendered.contains("bye = Bye\n"), "{rendered:?}");
         assert!(rendered.contains("hello = Bonjour"), "{rendered:?}");
         // Original parse error (junk) is still reported on re-parse.
-        assert!(matches!(fluent_syntax::parser::parse(rendered), Err(_)));
+        assert!(fluent_syntax::parser::parse(rendered).is_err());
     }
 
     #[test]
@@ -512,6 +507,19 @@ mod tests {
         let rendered = render_file(&file).unwrap();
         assert!(rendered.contains("\r\n"), "{rendered:?}");
         assert!(rendered.contains("b = Dos"), "{rendered:?}");
+    }
+
+    #[test]
+    fn resource_header_survives_surgical_edit_verbatim() {
+        let source = parse("hello = Hello\n");
+        let mut file = parse("#### Sample catalog header\n\nhello = Bonjour\n");
+        set(&mut file, &source, "hello", "Salut");
+        let rendered = render_file(&file).unwrap();
+        assert!(
+            rendered.starts_with("#### Sample catalog header\n"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("hello = Salut"), "{rendered:?}");
     }
 
     #[test]
