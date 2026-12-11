@@ -46,6 +46,25 @@ impl StatusFilter {
     }
 }
 
+/// Top-level central views. The detailed message editor stays the
+/// default; the dashboard and table are alternatives over the same
+/// project state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum View {
+    #[default]
+    Detail,
+    Dashboard,
+}
+
+impl View {
+    pub fn label(self) -> &'static str {
+        match self {
+            View::Detail => "Message editor",
+            View::Dashboard => "Dashboard",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DraftPart {
     pub part: PatternPart,
@@ -93,6 +112,9 @@ pub struct FluentEditorApp {
     pub search: String,
     pub filter: StatusFilter,
     pub drafts: Option<DraftSet>,
+    pub view: View,
+    /// Language whose per-file stats the dashboard shows.
+    pub dashboard_locale: Option<String>,
     // First-open source-locale picker.
     pub show_source_picker: bool,
     pub source_picker_choice: Option<String>,
@@ -135,6 +157,8 @@ impl FluentEditorApp {
             search: String::new(),
             filter: StatusFilter::All,
             drafts: None,
+            view: View::Detail,
+            dashboard_locale: None,
             show_source_picker: false,
             source_picker_choice: None,
             source_picker_error: None,
@@ -178,6 +202,8 @@ impl FluentEditorApp {
         self.drafts = None;
         self.search.clear();
         self.filter = StatusFilter::All;
+        self.view = View::Detail;
+        self.dashboard_locale = None;
     }
 
     pub fn open_path(&mut self, path: &Path) {
@@ -287,7 +313,9 @@ impl FluentEditorApp {
         if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
             let target = self.target_locale.clone();
             let file = self.selected_file.clone();
+            let view = self.view;
             self.open_path(&root);
+            self.view = view;
             if self.project.is_some() {
                 if let Some(target) = target
                     && self
@@ -663,7 +691,7 @@ impl eframe::App for FluentEditorApp {
                 });
         }
 
-        if has_project {
+        if has_project && self.view == View::Detail {
             Panel::left("message_list")
                 .resizable(true)
                 .default_size(330.0)
@@ -744,6 +772,20 @@ impl FluentEditorApp {
                 let source = project.source_locale().to_string();
                 let saved = project.has_saved_source_locale();
                 ui.horizontal(|ui| {
+                    // View tabs first (fixed width), then the truncating
+                    // path in whatever remains, then the source label.
+                    for view in [View::Detail, View::Dashboard] {
+                        let selected = self.view == view;
+                        let button = if selected {
+                            egui::Button::new(RichText::new(view.label()).strong()).fill(ACCENT)
+                        } else {
+                            egui::Button::new(view.label())
+                        };
+                        if ui.add(button).clicked() {
+                            self.view = view;
+                        }
+                    }
+                    ui.separator();
                     let available = ui.available_width();
                     // Reserve room for the trailing source label first so
                     // the (truncated) path can never run underneath it.
@@ -851,11 +893,16 @@ impl FluentEditorApp {
             return;
         }
         self.banners(ui);
-        self.ensure_drafts();
-        let rows = self.visible_rows();
-        self.editor_header(ui, &rows);
-        ui.separator();
-        self.editor(ui);
+        match self.view {
+            View::Dashboard => self.dashboard_view(ui),
+            View::Detail => {
+                self.ensure_drafts();
+                let rows = self.visible_rows();
+                self.editor_header(ui, &rows);
+                ui.separator();
+                self.editor(ui);
+            }
+        }
     }
 
     fn editor_header(&mut self, ui: &mut Ui, rows: &[MessageRow]) {
