@@ -41,13 +41,11 @@ impl FluentEditorApp {
                 for code in &codes {
                     let selected = self.source_picker_choice.as_deref() == Some(code.as_str());
                     ui.horizontal(|ui| {
-                        let marker = if selected { "●" } else { "○" };
-                        let label = RichText::new(format!("{marker} {code}")).strong();
-                        if ui.selectable_label(selected, label).clicked() {
+                        if ui.selectable_label(selected, code).clicked() {
                             self.source_picker_choice = Some(code.clone());
                         }
                         if *code == suggested {
-                            ui.label(RichText::new("(suggested)").weak().italics());
+                            ui.label(RichText::new("(suggested)").weak().italics().size(11.0));
                         }
                     });
                 }
@@ -63,13 +61,15 @@ impl FluentEditorApp {
                     if ui
                         .add_enabled(
                             self.source_picker_choice.is_some(),
-                            egui::Button::new("Use as source and remember").fill(ACCENT),
+                            egui::Button::new("Use as source and remember")
+                                .small()
+                                .fill(ACCENT),
                         )
                         .clicked()
                     {
                         confirm = true;
                     }
-                    if ui.button("Not now").clicked() {
+                    if ui.add(egui::Button::new("Not now").small()).clicked() {
                         dismiss = true;
                     }
                 });
@@ -143,12 +143,15 @@ impl FluentEditorApp {
                     let valid = validate_locale_code(&self.new_language_input).is_ok()
                         && !self.new_language_input.trim().is_empty();
                     if ui
-                        .add_enabled(valid, egui::Button::new("Create language").fill(ACCENT))
+                        .add_enabled(
+                            valid,
+                            egui::Button::new("Create language").small().fill(ACCENT),
+                        )
                         .clicked()
                     {
                         create = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(egui::Button::new("Cancel").small()).clicked() {
                         cancel = true;
                     }
                 });
@@ -196,10 +199,13 @@ impl FluentEditorApp {
                     ));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Discard and open").clicked() {
+                        if ui
+                            .add(egui::Button::new("Discard and open").small())
+                            .clicked()
+                        {
                             discard = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.add(egui::Button::new("Cancel").small()).clicked() {
                             keep = true;
                         }
                     });
@@ -226,10 +232,13 @@ impl FluentEditorApp {
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Discard and reload").clicked() {
+                        if ui
+                            .add(egui::Button::new("Discard and reload").small())
+                            .clicked()
+                        {
                             discard = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.add(egui::Button::new("Cancel").small()).clicked() {
                             keep = true;
                         }
                     });
@@ -266,13 +275,13 @@ impl FluentEditorApp {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Save and quit").clicked() {
+                        if ui.add(egui::Button::new("Save and quit").small()).clicked() {
                             save_quit = true;
                         }
-                        if ui.button("Discard and quit").clicked() {
+                        if ui.add(egui::Button::new("Discard and quit").small()).clicked() {
                             discard_quit = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.add(egui::Button::new("Cancel").small()).clicked() {
                             keep = true;
                         }
                     });

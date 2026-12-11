@@ -875,34 +875,41 @@ impl FluentEditorApp {
     }
 
     fn banners(&mut self, ui: &mut Ui) {
+        // Borderless: one quiet colored line each, no filled boxes.
         if let Some(error) = self.error.clone() {
             let mut dismiss = false;
-            egui::Frame::group(ui.style())
-                .fill(Color32::from_rgba_unmultiplied(192, 45, 38, 26))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&error).color(Color32::from_rgb(192, 45, 38)));
-                        if ui.button("Dismiss").clicked() {
-                            dismiss = true;
-                        }
-                    });
-                });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&error)
+                        .color(Color32::from_rgb(192, 45, 38))
+                        .size(12.0),
+                );
+                if ui
+                    .add(egui::Button::new("Dismiss").frame(false).small())
+                    .clicked()
+                {
+                    dismiss = true;
+                }
+            });
             if dismiss {
                 self.error = None;
             }
         }
         if let Some(notice) = self.notice.clone() {
             let mut dismiss = false;
-            egui::Frame::group(ui.style())
-                .fill(Color32::from_rgba_unmultiplied(30, 142, 62, 26))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&notice).color(Color32::from_rgb(30, 142, 62)));
-                        if ui.button("Dismiss").clicked() {
-                            dismiss = true;
-                        }
-                    });
-                });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&notice)
+                        .color(Color32::from_rgb(30, 142, 62))
+                        .size(12.0),
+                );
+                if ui
+                    .add(egui::Button::new("Dismiss").frame(false).small())
+                    .clicked()
+                {
+                    dismiss = true;
+                }
+            });
             if dismiss {
                 self.notice = None;
             }
@@ -912,45 +919,48 @@ impl FluentEditorApp {
     fn welcome(&mut self, ui: &mut Ui) {
         self.banners(ui);
         ui.vertical_centered(|ui| {
-            ui.add_space(60.0);
-            ui.heading(
-                RichText::new("Fluent Editor")
-                    .size(40.0)
-                    .strong()
-                    .color(ACCENT),
-            );
+            ui.add_space(48.0);
+            ui.label(RichText::new("Fluent Editor").strong().size(26.0));
             ui.label(
-                "A local-first desktop editor for Mozilla Fluent (.ftl) translation catalogs.",
+                RichText::new(
+                    "A local-first desktop editor for Mozilla Fluent (.ftl) translation catalogs.",
+                )
+                .weak()
+                .size(13.0),
             );
             ui.add_space(18.0);
             if ui
                 .add(
-                    egui::Button::new(RichText::new("Open a project folder…").size(17.0))
+                    egui::Button::new(RichText::new("Open a project folder…").size(14.0))
                         .fill(ACCENT),
                 )
                 .clicked()
             {
                 self.open_project_flow();
             }
-            ui.add_space(24.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                // Fit the window instead of a fixed 520px that overflowed
-                // on narrow screens.
-                ui.set_width(ui.available_width().clamp(0.0, 520.0));
-                ui.label(RichText::new("Expected layout").strong());
-                ui.label("your-project/");
-                ui.label("  locales/            (or l10n/, or the root itself)");
-                ui.label("    en-US/app.ftl   <- source catalogs");
-                ui.label("    fr/app.ftl      <- translations");
-                ui.label("    de/");
-                ui.add_space(6.0);
+            ui.add_space(28.0);
+            // Plain layout sketch (no box), fitted to the window.
+            ui.scope(|ui| {
+                ui.set_width(ui.available_width().clamp(0.0, 460.0));
+                ui.label(RichText::new("Expected layout").weak().size(11.0));
+                for line in [
+                    "your-project/",
+                    "  locales/            (or l10n/, or the root itself)",
+                    "    en-US/app.ftl   <- source catalogs",
+                    "    fr/app.ftl      <- translations",
+                    "    de/",
+                ] {
+                    ui.label(RichText::new(line).monospace().weak().size(12.0));
+                }
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "Locale folders are detected automatically, missing translations fall \
-                         back to the source, and creating a new language scaffolds it from \
-                         the source structure. Nothing leaves your machine.",
+                        "Locale folders are detected automatically and missing \
+                         translations fall back to the source. Nothing leaves \
+                         your machine.",
                     )
-                    .weak(),
+                    .weak()
+                    .size(12.0),
                 );
             });
         });
