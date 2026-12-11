@@ -109,7 +109,10 @@ impl FluentEditorApp {
         let position = visible.iter().position(|r| r.key == snap.key);
         let syntax_error = self.drafts.as_ref().and_then(|d| d.syntax_error.clone());
 
-        ui.horizontal(|ui| {
+        // Wrapped title/badges row, then a separate navigation row. The
+        // previous right-to-left navigation inside the title row could
+        // paint over long keys/badges at narrow widths.
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(snap.key.to_string())
                     .monospace()
@@ -134,28 +137,28 @@ impl FluentEditorApp {
                     status_color(MessageStatus::Missing),
                 );
             }
-            if let Some(index) = position {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let has_next = index + 1 < visible.len();
-                    if ui
-                        .add_enabled(has_next, egui::Button::new("Next message"))
-                        .clicked()
-                    {
-                        self.selected_entry = Some(visible[index + 1].key.to_string());
-                        self.drafts = None;
-                    }
-                    let has_prev = index > 0;
-                    if ui
-                        .add_enabled(has_prev, egui::Button::new("Previous message"))
-                        .clicked()
-                    {
-                        self.selected_entry = Some(visible[index - 1].key.to_string());
-                        self.drafts = None;
-                    }
-                    ui.label(format!("{} of {}", index + 1, visible.len()));
-                });
-            }
         });
+        if let Some(index) = position {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} of {}", index + 1, visible.len()));
+                let has_prev = index > 0;
+                if ui
+                    .add_enabled(has_prev, egui::Button::new("Previous message"))
+                    .clicked()
+                {
+                    self.selected_entry = Some(visible[index - 1].key.to_string());
+                    self.drafts = None;
+                }
+                let has_next = index + 1 < visible.len();
+                if ui
+                    .add_enabled(has_next, egui::Button::new("Next message"))
+                    .clicked()
+                {
+                    self.selected_entry = Some(visible[index + 1].key.to_string());
+                    self.drafts = None;
+                }
+            });
+        }
 
         if let Some(error) = &syntax_error {
             ui.label(
@@ -332,80 +335,98 @@ impl FluentEditorApp {
             })
             .collect();
 
+        // Side-by-side when there is room; stacked when narrow, where
+        // two squeezed columns were hard to read (and `ui.columns`
+        // panics on negative widths). Threshold is well above the
+        // minimum central-panel width with both side panels open.
         let mut changed = false;
-        ui.columns(2, |cols| {
-            // ---- Source (read-only) ----
-            {
-                let ui = &mut cols[0];
-                ui.heading(RichText::new(format!("Source · {}", snap.source_locale)).size(14.0));
-                if snap.source.is_none() {
-                    ui.label(RichText::new("(not present in the source catalog)").weak());
-                }
-                for (part, text) in &source_texts {
-                    ui.label(RichText::new(part.label()).strong().size(12.0));
-                    let mut owned = text.clone();
-                    ui.add(
-                        TextEdit::multiline(&mut owned)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(rows_for_text(text))
-                            .desired_width(f32::INFINITY)
-                            .interactive(false),
-                    );
-                }
-            }
-            // ---- Target (editable) ----
-            {
-                let ui = &mut cols[1];
-                let heading = if snap.is_source_locale {
-                    format!("Source · {}", snap.source_locale)
-                } else {
-                    format!("Translation · {}", snap.target_locale)
-                };
-                ui.heading(RichText::new(heading).size(14.0));
-                if snap.target.is_none() {
-                    ui.label(
-                        RichText::new("Not translated yet — type the translation here.")
-                            .weak()
-                            .italics(),
-                    );
-                }
-                let copied = &snap.copied_parts;
-                for draft_index in 0..self.drafts.as_ref().map_or(0, |d| d.parts.len()) {
-                    let (part, text) = {
-                        let draft = &self.drafts.as_ref().unwrap().parts[draft_index];
-                        (draft.part.clone(), draft.text.clone())
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(part.label()).strong().size(12.0));
-                        if copied.contains(&part) {
-                            word_badge(
-                                ui,
-                                "copied from source",
-                                status_color(MessageStatus::Missing),
-                            );
-                        }
-                    });
-                    let mut owned = text.clone();
-                    let response = ui.add(
-                        TextEdit::multiline(&mut owned)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(rows_for_text(&text))
-                            .desired_width(f32::INFINITY)
-                            .frame(egui::Frame::group(ui.style()))
-                            .hint_text("Write the translation…"),
-                    );
-                    if response.changed() {
-                        if let Some(drafts) = self.drafts.as_mut() {
-                            drafts.parts[draft_index].text = owned;
-                        }
-                        changed = true;
-                    }
-                }
-            }
-        });
+        if ui.available_width() < 560.0 {
+            self.source_column(ui, snap, &source_texts);
+            ui.separator();
+            changed = self.target_column(ui, snap);
+        } else {
+            ui.columns(2, |cols| {
+                self.source_column(&mut cols[0], snap, &source_texts);
+                changed |= self.target_column(&mut cols[1], snap);
+            });
+        }
         if changed {
             self.apply_drafts();
         }
+    }
+
+    fn source_column(
+        &self,
+        ui: &mut Ui,
+        snap: &EditorSnapshot,
+        source_texts: &[(PatternPart, String)],
+    ) {
+        ui.heading(RichText::new(format!("Source · {}", snap.source_locale)).size(14.0));
+        if snap.source.is_none() {
+            ui.label(RichText::new("(not present in the source catalog)").weak());
+        }
+        for (part, text) in source_texts {
+            ui.label(RichText::new(part.label()).strong().size(12.0));
+            let mut owned = text.clone();
+            ui.add(
+                TextEdit::multiline(&mut owned)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_rows(rows_for_text(text))
+                    .desired_width(f32::INFINITY)
+                    .interactive(false),
+            );
+        }
+    }
+
+    /// Editable target column; returns whether any draft changed.
+    fn target_column(&mut self, ui: &mut Ui, snap: &EditorSnapshot) -> bool {
+        let mut changed = false;
+        let heading = if snap.is_source_locale {
+            format!("Source · {}", snap.source_locale)
+        } else {
+            format!("Translation · {}", snap.target_locale)
+        };
+        ui.heading(RichText::new(heading).size(14.0));
+        if snap.target.is_none() {
+            ui.label(
+                RichText::new("Not translated yet — type the translation here.")
+                    .weak()
+                    .italics(),
+            );
+        }
+        let copied = &snap.copied_parts;
+        for draft_index in 0..self.drafts.as_ref().map_or(0, |d| d.parts.len()) {
+            let (part, text) = {
+                let draft = &self.drafts.as_ref().unwrap().parts[draft_index];
+                (draft.part.clone(), draft.text.clone())
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(part.label()).strong().size(12.0));
+                if copied.contains(&part) {
+                    word_badge(
+                        ui,
+                        "copied from source",
+                        status_color(MessageStatus::Missing),
+                    );
+                }
+            });
+            let mut owned = text.clone();
+            let response = ui.add(
+                TextEdit::multiline(&mut owned)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_rows(rows_for_text(&text))
+                    .desired_width(f32::INFINITY)
+                    .frame(egui::Frame::group(ui.style()))
+                    .hint_text("Write the translation…"),
+            );
+            if response.changed() {
+                if let Some(drafts) = self.drafts.as_mut() {
+                    drafts.parts[draft_index].text = owned;
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn placeholders_strip(&self, ui: &mut Ui, snap: &EditorSnapshot) {

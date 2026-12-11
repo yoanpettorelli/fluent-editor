@@ -884,7 +884,7 @@ impl FluentEditorApp {
             egui::Frame::group(ui.style())
                 .fill(Color32::from_rgba_unmultiplied(30, 142, 62, 26))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&notice).color(Color32::from_rgb(30, 142, 62)));
                         if ui.button("Dismiss").clicked() {
                             dismiss = true;
@@ -922,7 +922,9 @@ impl FluentEditorApp {
             }
             ui.add_space(24.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(520.0);
+                // Fit the window instead of a fixed 520px that overflowed
+                // on narrow screens.
+                ui.set_width(ui.available_width().clamp(0.0, 520.0));
                 ui.label(RichText::new("Expected layout").strong());
                 ui.label("your-project/");
                 ui.label("  locales/            (or l10n/, or the root itself)");
@@ -970,7 +972,7 @@ impl FluentEditorApp {
             return;
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(rel.display().to_string()).strong().size(16.0));
             ui.label(
                 RichText::new(format!(
@@ -1036,7 +1038,7 @@ impl FluentEditorApp {
         let target_missing =
             project.file_for(target, rel).is_none() && !project.is_source_locale(target);
         if target_missing {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
                         "This file does not exist in “{target}” yet. Editing creates it from the source structure."
@@ -1058,8 +1060,9 @@ impl FluentEditorApp {
             });
         }
 
-        // Search + status filters.
-        ui.horizontal(|ui| {
+        // Search + status filters (wrapped so the six filter chips and
+        // the count label reflow instead of overlapping at narrow widths).
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.search)
                     .hint_text("Search messages, comments, translations…")
@@ -1125,7 +1128,9 @@ impl FluentEditorApp {
                         };
                         let label = egui::RichText::new(id_text).monospace().strong();
                         let mut clicked = false;
-                        ui.horizontal(|ui| {
+                        // Wrapped: long ids push badges to the next line
+                        // instead of painting over them.
+                        ui.horizontal_wrapped(|ui| {
                             let response = ui.selectable_label(selected, label);
                             clicked = response.clicked();
                             translation_status_badge(ui, row.status);
@@ -1137,7 +1142,10 @@ impl FluentEditorApp {
                             }
                         });
                         if !row.preview.is_empty() {
-                            ui.label(RichText::new(&row.preview).weak().size(12.0));
+                            ui.add(
+                                Label::new(RichText::new(&row.preview).weak().size(12.0))
+                                    .truncate(),
+                            );
                         }
                         if clicked {
                             self.selected_entry = Some(row.key.to_string());
