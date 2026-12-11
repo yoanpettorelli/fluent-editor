@@ -19,10 +19,11 @@ in exactly the format they already have.
 - **Project opening** — native directory picker (or pass a folder on the
   command line), with automatic detection of `locales/`, `l10n/`, `i18n/`
   containers, root-level locale directories, and single-locale folders.
-- **Sidebar** — Overview/Editor/Table navigation, a language list
-  with Translated/Approved mini bars, the source-locale picker, and
-  a file list flagging missing files, unsaved changes and parse
-  errors. The source locale you pick is **remembered per project**
+- **Sidebar** — Overview/Editor/Table navigation, language
+  selection (progress statistics live in the Overview), the
+  source-locale picker, and a file list flagging missing files,
+  unsaved changes and parse errors. The source locale you pick is
+  **remembered per project**
   (you're asked once, on first opening an unsaved project) and
   restored on every reopen.
 - **Message editor** — search and status chips over a message list;
@@ -35,8 +36,8 @@ in exactly the format they already have.
   it in the editor.
 - **Multilingual table** — message keys as rows, languages as
   columns, across all catalog files (or one file via the *All files*
-  filter): per-language header progress, inline value editing,
-  search and status filtering, five sort orders, resizable columns
+  filter): inline value editing (double-click a cell), search and
+  status filtering, five sort orders, resizable columns
   (drag the header edges), a source-column toggle and per-language
   visibility controls in the *Languages* menu.
 - **Approvals & review** — messages distinguish *Missing*, *Translated*,
