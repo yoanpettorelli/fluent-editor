@@ -1,6 +1,12 @@
-//! Sidebar: app title, view navigation, languages with progress,
-//! catalog files, and the project actions (open / reload / save /
-//! new language) that used to live in a top bar.
+//! Sidebar: app title, view navigation, and the project actions
+//! (open / reload / save) that used to live in a top bar. The middle
+//! sections are contextual to the active view, so each control has
+//! one logical location: LANGUAGES (working-language selection,
+//! source picker, + Language) shows in Overview and Editor — the
+//! Table owns language columns in its header/menu — and FILES
+//! (editor file selection) shows only in the Editor, whose list the
+//! Table's own file filter and the Overview's Files card would
+//! otherwise duplicate.
 
 use eframe::egui::{self, Align2, ComboBox, CornerRadius, FontId, ScrollArea, Sense, Ui};
 
@@ -50,131 +56,135 @@ impl FluentEditorApp {
         }
 
         ui.add_space(20.0);
-        section_title(ui, "LANGUAGES");
-        ui.add_space(4.0);
-        for code in &codes {
-            let is_source = *code == source;
-            let is_target = target.as_deref() == Some(code.as_str());
-            let progress = self
-                .project
-                .as_ref()
-                .map_or_else(Progress::default, |p| p.progress(code, None));
-            self.language_row(ui, content_width, code, is_source, is_target);
-            if !is_source {
-                mini_bar(
-                    ui,
-                    "Translated",
-                    fraction(progress.translated, progress.total),
-                    ACCENT,
-                );
-                mini_bar(
-                    ui,
-                    "Approved",
-                    fraction(progress.approved, progress.total),
-                    super::theme::APPROVED,
-                );
-            }
-            ui.add_space(6.0);
-        }
-
-        // Source-locale picker (compact combo, same behavior as before).
-        let mut chosen_source: Option<String> = None;
-        ComboBox::from_id_salt("source_locale")
-            .selected_text(text(format!("Source: {source}"), 12.0, MUTED))
-            .width(content_width)
-            .show_ui(ui, |ui| {
-                for code in &codes {
-                    if ui.selectable_label(code == &source, code).clicked() {
-                        chosen_source = Some(code.clone());
-                    }
-                }
-            });
-        if let Some(code) = chosen_source {
-            if let Some(project) = self.project.as_mut() {
-                let _ = project.set_source_locale(&code);
-            }
-            self.drafts = None;
-        }
-        if !saved_source {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(text("not remembered", 11.0, MUTED));
-                if ui
-                    .add(
-                        egui::Button::new(semi("Remember", 12.0, ACCENT))
-                            .frame(false)
-                            .small(),
-                    )
-                    .clicked()
-                    && let Some(project) = self.project.as_mut()
-                {
-                    let current = project.source_locale().to_string();
-                    match project.set_source_locale(&current) {
-                        Ok(()) => {}
-                        Err(err) => self.error = Some(err.to_string()),
-                    }
-                }
-            });
-        }
-
-        ui.add_space(6.0);
-        ui.add(
-            egui::Button::new(semi("+ Language…", 12.0, ACCENT))
-                .frame(false)
-                .small(),
-        )
-        .on_hover_text("Create a new language from the source structure")
-        .clicked()
-        .then(|| {
-            self.show_new_language = true;
-            self.new_language_error = None;
-        });
-
-        ui.add_space(14.0);
-        section_title(ui, "FILES");
-        ui.add_space(4.0);
-        let files_height = (ui.available_height() - ACTIONS_HEIGHT).max(48.0);
-        ScrollArea::vertical()
-            .id_salt("sidebar-files")
-            .max_height(files_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                let Some(target_code) = &target else {
-                    return;
-                };
-                for rel in &files {
-                    let (total, target_missing_file, target_dirty, has_parse_errors) =
-                        match &self.project {
-                            Some(project) => (
-                                project.progress(target_code, Some(rel)).total,
-                                project.file_for(target_code, rel).is_none()
-                                    && !project.is_source_locale(target_code),
-                                project
-                                    .file_for(target_code, rel)
-                                    .is_some_and(|f| f.is_dirty()),
-                                project
-                                    .file_for(target_code, rel)
-                                    .is_some_and(|f| !f.parse_errors.is_empty())
-                                    || project
-                                        .source_file(rel)
-                                        .is_some_and(|f| !f.parse_errors.is_empty()),
-                            ),
-                            None => return,
-                        };
-                    let selected = self.selected_file.as_ref() == Some(rel);
-                    self.file_row(
+        if self.view != View::Table {
+            section_title(ui, "LANGUAGES");
+            ui.add_space(4.0);
+            for code in &codes {
+                let is_source = *code == source;
+                let is_target = target.as_deref() == Some(code.as_str());
+                let progress = self
+                    .project
+                    .as_ref()
+                    .map_or_else(Progress::default, |p| p.progress(code, None));
+                self.language_row(ui, content_width, code, is_source, is_target);
+                if !is_source {
+                    mini_bar(
                         ui,
-                        content_width,
-                        rel,
-                        total,
-                        selected,
-                        FileFlags {
-                            missing: target_missing_file,
-                            unsaved: target_dirty,
-                            parse_errors: has_parse_errors,
-                        },
+                        "Translated",
+                        fraction(progress.translated, progress.total),
+                        ACCENT,
+                    );
+                    mini_bar(
+                        ui,
+                        "Approved",
+                        fraction(progress.approved, progress.total),
+                        super::theme::APPROVED,
                     );
                 }
+                ui.add_space(6.0);
+            }
+
+            // Source-locale picker (compact combo, same behavior as before).
+            let mut chosen_source: Option<String> = None;
+            ComboBox::from_id_salt("source_locale")
+                .selected_text(text(format!("Source: {source}"), 12.0, MUTED))
+                .width(content_width)
+                .show_ui(ui, |ui| {
+                    for code in &codes {
+                        if ui.selectable_label(code == &source, code).clicked() {
+                            chosen_source = Some(code.clone());
+                        }
+                    }
+                });
+            if let Some(code) = chosen_source {
+                if let Some(project) = self.project.as_mut() {
+                    let _ = project.set_source_locale(&code);
+                }
+                self.drafts = None;
+            }
+            if !saved_source {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text("not remembered", 11.0, MUTED));
+                    if ui
+                        .add(
+                            egui::Button::new(semi("Remember", 12.0, ACCENT))
+                                .frame(false)
+                                .small(),
+                        )
+                        .clicked()
+                        && let Some(project) = self.project.as_mut()
+                    {
+                        let current = project.source_locale().to_string();
+                        match project.set_source_locale(&current) {
+                            Ok(()) => {}
+                            Err(err) => self.error = Some(err.to_string()),
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(6.0);
+            ui.add(
+                egui::Button::new(semi("+ Language…", 12.0, ACCENT))
+                    .frame(false)
+                    .small(),
+            )
+            .on_hover_text("Create a new language from the source structure")
+            .clicked()
+            .then(|| {
+                self.show_new_language = true;
+                self.new_language_error = None;
             });
+        }
+
+        if self.view == View::Editor {
+            ui.add_space(14.0);
+            section_title(ui, "FILES");
+            ui.add_space(4.0);
+            let files_height = (ui.available_height() - ACTIONS_HEIGHT).max(48.0);
+            ScrollArea::vertical()
+                .id_salt("sidebar-files")
+                .max_height(files_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let Some(target_code) = &target else {
+                        return;
+                    };
+                    for rel in &files {
+                        let (total, target_missing_file, target_dirty, has_parse_errors) =
+                            match &self.project {
+                                Some(project) => (
+                                    project.progress(target_code, Some(rel)).total,
+                                    project.file_for(target_code, rel).is_none()
+                                        && !project.is_source_locale(target_code),
+                                    project
+                                        .file_for(target_code, rel)
+                                        .is_some_and(|f| f.is_dirty()),
+                                    project
+                                        .file_for(target_code, rel)
+                                        .is_some_and(|f| !f.parse_errors.is_empty())
+                                        || project
+                                            .source_file(rel)
+                                            .is_some_and(|f| !f.parse_errors.is_empty()),
+                                ),
+                                None => return,
+                            };
+                        let selected = self.selected_file.as_ref() == Some(rel);
+                        self.file_row(
+                            ui,
+                            content_width,
+                            rel,
+                            total,
+                            selected,
+                            FileFlags {
+                                missing: target_missing_file,
+                                unsaved: target_dirty,
+                                parse_errors: has_parse_errors,
+                            },
+                        );
+                    }
+                });
+        }
 
         ui.add_space(8.0);
         ui.separator();
@@ -223,13 +233,6 @@ impl FluentEditorApp {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(egui::Button::new(semi("New language…", 12.0, INK)).small())
-                .clicked()
-            {
-                self.show_new_language = true;
-                self.new_language_error = None;
-            }
             let dirty = self.dirty_count();
             let metadata_dirty = self.project.as_ref().is_some_and(|p| p.metadata_dirty());
             let (label, active) = if dirty > 0 {

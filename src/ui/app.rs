@@ -121,7 +121,6 @@ pub struct FluentEditorApp {
     pub drafts: Option<DraftSet>,
     pub view: View,
     /// Language whose per-file stats the dashboard shows.
-    pub overview_locale: Option<String>,
     // Multilingual table view state.
     pub table_search: String,
     pub table_status_filter: Option<fluent_editor::project::TranslationStatus>,
@@ -178,7 +177,6 @@ impl FluentEditorApp {
             filter: StatusFilter::All,
             drafts: None,
             view: View::Editor,
-            overview_locale: None,
             table_search: String::new(),
             table_file_filter: None,
             table_status_filter: None,
@@ -244,7 +242,6 @@ impl FluentEditorApp {
         self.search.clear();
         self.filter = StatusFilter::All;
         self.view = View::Editor;
-        self.overview_locale = None;
         self.table_search.clear();
         self.table_file_filter = None;
         self.table_status_filter = None;

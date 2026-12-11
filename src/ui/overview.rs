@@ -3,7 +3,7 @@
 //! opens it in the editor; the locale selector retargets the view
 //! (and the editor) to another language.
 
-use eframe::egui::{self, ComboBox, Label, ScrollArea, Sense, Ui, UiBuilder, vec2};
+use eframe::egui::{self, Label, ScrollArea, Sense, Ui, UiBuilder, vec2};
 
 use fluent_editor::project::{LocaleStats, Progress};
 
@@ -115,12 +115,21 @@ impl FluentEditorApp {
             return;
         };
         let locale_stats = project.stats_by_locale();
-        let codes: Vec<String> = locale_stats.iter().map(|s| s.locale.clone()).collect();
         let source_code = project.source_locale().to_string();
         let file_count = project.all_relative_files().len();
         let summary = summarize(&locale_stats, file_count);
-        let focus = match &self.overview_locale {
-            Some(code) if locale_stats.iter().any(|s| &s.locale == code) => code.clone(),
+        // The focus language is the sidebar's working language (the
+        // single language-selection location); if the source locale
+        // itself is selected for editing, fall back to the first
+        // target language for the headline/tiles.
+        let focus = match &self.target_locale {
+            Some(code)
+                if locale_stats
+                    .iter()
+                    .any(|s| &s.locale == code && !s.is_source) =>
+            {
+                code.clone()
+            }
             _ => locale_stats
                 .iter()
                 .find(|s| !s.is_source)
@@ -128,9 +137,6 @@ impl FluentEditorApp {
                 .or_else(|| locale_stats.first().map(|s| s.locale.clone()))
                 .unwrap_or_default(),
         };
-        if self.overview_locale.as_deref() != Some(focus.as_str()) {
-            self.overview_locale = Some(focus.clone());
-        }
         let focus_progress = locale_stats
             .iter()
             .find(|s| s.locale == focus)
@@ -141,7 +147,6 @@ impl FluentEditorApp {
             .filter(|s| !s.is_source)
             .map(|s| locale_name(&s.locale))
             .collect();
-        let show_selector = codes.len() > 1;
 
         ScrollArea::vertical()
             .id_salt("overview-page")
@@ -213,17 +218,13 @@ impl FluentEditorApp {
 
                 // Per-file progress card.
                 let mut open_file: Option<std::path::PathBuf> = None;
-                let mut chosen_locale: Option<String> = None;
                 card(0).show(ui, |ui| {
                     let inner_width = ui.available_width();
                     let spacing_x = ui.spacing().item_spacing.x;
-                    // Reserve room for the locale selector at the
-                    // header row's right end when it is shown.
-                    let selector_width = if show_selector { 142.0 } else { 0.0 };
                     let widths = allocate_column_widths(
                         &[200.0, 320.0, 320.0],
                         &[130.0, 150.0, 150.0],
-                        (inner_width - 40.0 - 2.0 * spacing_x - selector_width).max(0.0),
+                        (inner_width - 40.0 - 2.0 * spacing_x).max(0.0),
                     );
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
@@ -239,19 +240,6 @@ impl FluentEditorApp {
                         exact_cell(ui, vec2(widths[2], 20.0), |ui| {
                             ui.label(semi("APPROVED", 11.0, MUTED));
                         });
-                        if show_selector {
-                            ui.add_space(spacing_x);
-                            ComboBox::from_id_salt("overview_locale")
-                                .selected_text(focus.clone())
-                                .width(130.0)
-                                .show_ui(ui, |ui| {
-                                    for code in &codes {
-                                        if ui.selectable_label(code == &focus, code).clicked() {
-                                            chosen_locale = Some(code.clone());
-                                        }
-                                    }
-                                });
-                        }
                     });
                     ui.add_space(8.0);
 
@@ -316,11 +304,6 @@ impl FluentEditorApp {
                     ui.add_space(10.0);
                 });
 
-                if let Some(code) = chosen_locale {
-                    self.overview_locale = Some(code.clone());
-                    self.target_locale = Some(code);
-                    self.drafts = None;
-                }
                 if let Some(rel) = open_file {
                     self.selected_file = Some(rel);
                     self.selected_entry = None;
