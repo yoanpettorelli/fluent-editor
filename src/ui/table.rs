@@ -396,7 +396,7 @@ impl FluentEditorApp {
             CellAction::OpenDetail(key_display) => {
                 self.selected_entry = Some(key_display);
                 self.drafts = None;
-                self.view = super::app::View::Detail;
+                self.view = super::app::View::Editor;
             }
         }
     }

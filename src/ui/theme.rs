@@ -3,8 +3,9 @@
 //! flat — no shadows or gradients, one 8px corner radius, 1px borders.
 
 use eframe::egui::{
-    Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect,
-    Response, RichText, Stroke, TextStyle, Theme, Ui, Visuals, pos2, vec2,
+    Align, Align2, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    Label, Painter, ProgressBar, Response, RichText, Sense, Stroke, TextStyle, Theme, Ui, Visuals,
+    pos2, vec2,
 };
 
 use fluent_editor::catalog::{MessageStatus, Severity};
@@ -43,6 +44,13 @@ pub fn mono_semibold_family() -> FontFamily {
 pub fn semi(text: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(text.into())
         .font(FontId::new(size, semibold_family()))
+        .color(color)
+}
+
+/// Inter Bold text in `color` at `size` points.
+pub fn bold(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text.into())
+        .font(FontId::new(size, bold_family()))
         .color(color)
 }
 
@@ -187,6 +195,145 @@ fn load_fonts(ctx: &Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Sidebar navigation entry: full-width row, soft accent background
+/// when active, muted semibold text otherwise (mockup sidebar).
+pub fn nav_item(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let fill = if active {
+        ACCENT_SOFT
+    } else if response.hovered() {
+        Color32::from_rgb(0xEE, 0xF0, 0xF4)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    }
+    let fg = if active { ACCENT } else { MUTED };
+    ui.painter().text(
+        pos2(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(14.0, semibold_family()),
+        fg,
+    );
+    response
+}
+
+/// Small-caps section heading in the sidebar ("LANGUAGES", "FILES").
+pub fn section_title(ui: &mut Ui, title: &str) {
+    ui.label(semi(title, 11.0, MUTED));
+}
+
+/// Mini labeled bar: "Translated ▬▬▬ 100%" (sidebar + table header).
+/// Sized from the entry width so label + bar + percentage (and the
+/// spacing between them) never overflow the available row width.
+pub fn mini_bar(ui: &mut Ui, label: &str, fraction: f32, color: Color32) {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let spacing = ui.spacing().item_spacing.x;
+    let total = ui.available_width();
+    let bar_width = (total - 62.0 - 32.0 - 2.0 * spacing).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [62.0, 14.0],
+            Label::new(text(label, 11.0, MUTED)).halign(Align::Min),
+        );
+        ui.add(
+            ProgressBar::new(fraction)
+                .desired_height(4.0)
+                .desired_width(bar_width)
+                .fill(color)
+                .corner_radius(2),
+        );
+        ui.add_sized(
+            [32.0, 14.0],
+            Label::new(text(
+                format!("{}%", (fraction * 100.0).round() as i32),
+                11.0,
+                MUTED,
+            ))
+            .halign(Align::Max),
+        );
+    });
+}
+
+/// Truncate `text` with an ellipsis so it fits `max_width` in `font`
+/// (for painter-drawn rows, where `Label::truncate` is not involved).
+pub fn ellipsize(painter: &Painter, text: &str, font: &FontId, max_width: f32) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    let width_of = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), font.clone(), INK)
+            .size()
+            .x
+    };
+    if width_of(text) <= max_width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let trial = format!("{out}{ch}…");
+        if width_of(&trial) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+/// Human-readable language name for common locale codes ("fr" →
+/// "French", "en-US" → "English"); unknown codes are returned as-is.
+pub fn locale_name(code: &str) -> String {
+    let primary = code.split(['-', '_']).next().unwrap_or(code);
+    let name = match primary.to_ascii_lowercase().as_str() {
+        "en" => "English",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "nl" => "Dutch",
+        "pl" => "Polish",
+        "ru" => "Russian",
+        "uk" => "Ukrainian",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "zh" => "Chinese",
+        "ar" => "Arabic",
+        "he" => "Hebrew",
+        "sv" => "Swedish",
+        "da" => "Danish",
+        "nb" | "no" => "Norwegian",
+        "fi" => "Finnish",
+        "cs" => "Czech",
+        "sk" => "Slovak",
+        "hu" => "Hungarian",
+        "ro" => "Romanian",
+        "bg" => "Bulgarian",
+        "hr" => "Croatian",
+        "sr" => "Serbian",
+        "sl" => "Slovenian",
+        "et" => "Estonian",
+        "lv" => "Latvian",
+        "lt" => "Lithuanian",
+        "el" => "Greek",
+        "tr" => "Turkish",
+        "id" => "Indonesian",
+        "vi" => "Vietnamese",
+        "th" => "Thai",
+        "hi" => "Hindi",
+        "fa" => "Persian",
+        "ur" => "Urdu",
+        "bn" => "Bengali",
+        "ms" => "Malay",
+        _ => return code.to_owned(),
+    };
+    name.to_owned()
+}
+
 pub fn status_color(status: MessageStatus) -> Color32 {
     match status {
         MessageStatus::Complete => APPROVED,
@@ -222,27 +369,16 @@ pub fn word_badge(ui: &mut Ui, text: &str, color: Color32) {
     ui.label(RichText::new(text).size(11.0).color(color));
 }
 
-/// Minimal navigation tab: frameless text button, accent-colored with
-/// a 2px underline when active, muted otherwise. Replaces chunky
-/// filled pill buttons in the top bar.
-pub fn nav_tab(ui: &mut Ui, label: &str, selected: bool) -> Response {
-    let color = if selected { ACCENT } else { MUTED };
-    let button_text = if selected {
-        semi(label, 14.0, color)
-    } else {
-        text(label, 14.0, color)
-    };
-    let response = ui.add(Button::new(button_text).frame(false).small());
-    if selected {
-        let rect = response.rect;
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                pos2(rect.left(), rect.bottom() - 2.0),
-                vec2(rect.width(), 2.0),
-            ),
-            1.0,
-            ACCENT,
-        );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_name_maps_common_codes() {
+        assert_eq!(locale_name("fr"), "French");
+        assert_eq!(locale_name("en-US"), "English");
+        assert_eq!(locale_name("pt-BR"), "Portuguese");
+        assert_eq!(locale_name("zh-Hans"), "Chinese");
+        assert_eq!(locale_name("xx-YY"), "xx-YY");
     }
-    response
 }

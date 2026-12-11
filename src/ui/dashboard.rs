@@ -177,7 +177,7 @@ fn stats_cells(ui: &mut Ui, widths: &[f32], progress: &Progress, is_source: bool
 }
 
 impl FluentEditorApp {
-    pub fn dashboard_view(&mut self, ui: &mut Ui) {
+    pub fn overview_view(&mut self, ui: &mut Ui) {
         // Snapshot owned statistics first; clicks below mutate app state.
         let Some(project) = &self.project else {
             return;
@@ -189,12 +189,12 @@ impl FluentEditorApp {
             .find(|s| !s.is_source)
             .map(|s| s.locale.clone())
             .or_else(|| locale_stats.first().map(|s| s.locale.clone()));
-        let dash_locale = match &self.dashboard_locale {
+        let dash_locale = match &self.overview_locale {
             Some(code) if locale_stats.iter().any(|s| &s.locale == code) => code.clone(),
             _ => default_locale.clone().unwrap_or_default(),
         };
-        if self.dashboard_locale.as_deref() != Some(dash_locale.as_str()) {
-            self.dashboard_locale = Some(dash_locale.clone());
+        if self.overview_locale.as_deref() != Some(dash_locale.as_str()) {
+            self.overview_locale = Some(dash_locale.clone());
         }
         let file_stats = project.stats_by_file(&dash_locale);
         let codes: Vec<String> = locale_stats.iter().map(|s| s.locale.clone()).collect();
@@ -287,7 +287,7 @@ impl FluentEditorApp {
                         )
                         .clicked()
                     {
-                        self.dashboard_locale = Some(row.locale.clone());
+                        self.overview_locale = Some(row.locale.clone());
                         self.target_locale = Some(row.locale.clone());
                         self.drafts = None;
                     }
@@ -302,7 +302,7 @@ impl FluentEditorApp {
                             .size(13.0),
                     );
                     let mut chosen: Option<String> = None;
-                    ComboBox::from_id_salt("dashboard_locale")
+                    ComboBox::from_id_salt("overview_locale")
                         .selected_text(dash_locale.clone())
                         .show_ui(ui, |ui| {
                             for code in &codes {
@@ -312,7 +312,7 @@ impl FluentEditorApp {
                             }
                         });
                     if let Some(code) = chosen {
-                        self.dashboard_locale = Some(code.clone());
+                        self.overview_locale = Some(code.clone());
                         self.target_locale = Some(code);
                         self.drafts = None;
                     }
@@ -348,7 +348,7 @@ impl FluentEditorApp {
                         self.selected_file = Some(row.relative_path.clone());
                         self.selected_entry = None;
                         self.drafts = None;
-                        self.view = super::app::View::Detail;
+                        self.view = super::app::View::Editor;
                     }
                     ui.separator();
                 }

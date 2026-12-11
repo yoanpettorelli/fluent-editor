@@ -8,16 +8,17 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{
-    self, CentralPanel, Color32, Key, Label, Panel, RichText, ScrollArea, TextEdit, Ui,
-};
+use eframe::egui::{self, CentralPanel, Key, Label, Panel, RichText, ScrollArea, TextEdit, Ui};
 
 use fluent_editor::catalog::{
     AstEntry, EntryKey, MessageStatus, PatternPart, entry_comment, entry_parts, pattern_to_text,
 };
 use fluent_editor::project::Project;
 
-use super::theme::{ACCENT, nav_tab, status_color, translation_status_badge};
+use super::theme::{
+    ACCENT, APPROVED, BG, INK, MISSING, MUTED, SURFACE, bold, semi, status_color, text,
+    translation_status_badge,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusFilter {
@@ -53,22 +54,22 @@ impl StatusFilter {
 }
 
 /// Top-level central views. The detailed message editor stays the
-/// default; the dashboard and table are alternatives over the same
+/// default; the overview and table are alternatives over the same
 /// project state.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum View {
+    Overview,
     #[default]
-    Detail,
+    Editor,
     Table,
-    Dashboard,
 }
 
 impl View {
     pub fn label(self) -> &'static str {
         match self {
-            View::Detail => "Message editor",
+            View::Overview => "Overview",
+            View::Editor => "Editor",
             View::Table => "Table",
-            View::Dashboard => "Dashboard",
         }
     }
 }
@@ -124,7 +125,7 @@ pub struct FluentEditorApp {
     pub drafts: Option<DraftSet>,
     pub view: View,
     /// Language whose per-file stats the dashboard shows.
-    pub dashboard_locale: Option<String>,
+    pub overview_locale: Option<String>,
     // Multilingual table view state.
     pub table_search: String,
     pub table_status_filter: Option<fluent_editor::project::TranslationStatus>,
@@ -176,8 +177,8 @@ impl FluentEditorApp {
             search: String::new(),
             filter: StatusFilter::All,
             drafts: None,
-            view: View::Detail,
-            dashboard_locale: None,
+            view: View::Editor,
+            overview_locale: None,
             table_search: String::new(),
             table_status_filter: None,
             table_sort: fluent_editor::project::TableSort::KeyAsc,
@@ -210,11 +211,12 @@ impl FluentEditorApp {
         }
         // Docs tooling (screenshot feature only): allow capturing the
         // table/dashboard views for documentation via
-        // FLUENT_EDITOR_VIEW=table|dashboard.
+        // FLUENT_EDITOR_VIEW=overview|editor|table (dashboard = overview).
         #[cfg(feature = "screenshot")]
         match std::env::var("FLUENT_EDITOR_VIEW").ok().as_deref() {
             Some("table") => app.view = View::Table,
-            Some("dashboard") => app.view = View::Dashboard,
+            Some("dashboard" | "overview") => app.view = View::Overview,
+            Some("editor") => app.view = View::Editor,
             _ => {}
         }
         app
@@ -240,8 +242,8 @@ impl FluentEditorApp {
         self.drafts = None;
         self.search.clear();
         self.filter = StatusFilter::All;
-        self.view = View::Detail;
-        self.dashboard_locale = None;
+        self.view = View::Editor;
+        self.overview_locale = None;
         self.table_search.clear();
         self.table_status_filter = None;
         self.table_sort = fluent_editor::project::TableSort::KeyAsc;
@@ -726,14 +728,10 @@ impl eframe::App for FluentEditorApp {
             self.confirm_quit = true;
         }
 
-        Panel::top("top_bar").show(ui, |ui| {
-            self.top_bar(ui);
-        });
-
         // Compute rows once per frame (also keeps the selection valid).
-        // Only the detailed view needs them; table/dashboard compute
+        // Only the editor view needs them; table/overview compute
         // their own snapshots.
-        let rows = if self.project.is_some() && self.view == View::Detail {
+        let rows = if self.project.is_some() && self.view == View::Editor {
             self.fix_selection()
         } else {
             Vec::new()
@@ -742,15 +740,19 @@ impl eframe::App for FluentEditorApp {
 
         if self.project.is_some() {
             Panel::left("sidebar")
-                .resizable(true)
-                .default_size(300.0)
-                .size_range(egui::Rangef::new(220.0, 460.0))
+                .exact_size(232.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .inner_margin(egui::Margin::symmetric(12, 24)),
+                )
                 .show(ui, |ui| {
                     self.sidebar(ui);
                 });
         }
 
-        if has_project && self.view == View::Detail {
+        if has_project && self.view == View::Editor {
             Panel::left("message_list")
                 .resizable(true)
                 .default_size(330.0)
@@ -760,9 +762,15 @@ impl eframe::App for FluentEditorApp {
                 });
         }
 
-        CentralPanel::default().show(ui, |ui| {
-            self.central(ui);
-        });
+        CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(40, 32)),
+            )
+            .show(ui, |ui| {
+                self.central(ui);
+            });
 
         self.new_language_dialog(ui.ctx());
         self.confirm_dialogs(ui.ctx());
@@ -771,110 +779,12 @@ impl eframe::App for FluentEditorApp {
 }
 
 impl FluentEditorApp {
-    fn top_bar(&mut self, ui: &mut Ui) {
-        // Two rows: actions on the first, context (root path / hint) on
-        // the second. The previous single row mixed a truncating path
-        // label and right-aligned buttons in one horizontal layout,
-        // which overlapped at narrow widths.
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Fluent Editor").strong().size(14.0));
-                if ui.add(egui::Button::new("Open project…").small()).clicked() {
-                    self.open_project_flow();
-                }
-                if self.project.is_some() {
-                    if ui.add(egui::Button::new("Reload").small()).clicked() {
-                        self.reload();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let dirty = self.dirty_count();
-                        let metadata_dirty =
-                            self.project.as_ref().is_some_and(|p| p.metadata_dirty());
-                        let save_text = if dirty > 0 {
-                            format!("Save all ({dirty})")
-                        } else if metadata_dirty {
-                            "Save metadata".to_string()
-                        } else {
-                            "Saved".to_string()
-                        };
-                        let save_button = egui::Button::new(save_text).small().fill(
-                            if dirty > 0 || metadata_dirty {
-                                ACCENT
-                            } else {
-                                ui.visuals().widgets.inactive.bg_fill
-                            },
-                        );
-                        if ui
-                            .add_enabled(dirty > 0 || metadata_dirty, save_button)
-                            .clicked()
-                        {
-                            self.save();
-                        }
-                        if ui.add(egui::Button::new("New language…").small()).clicked() {
-                            self.show_new_language = true;
-                            self.new_language_error = None;
-                        }
-                    });
-                }
-            });
-            if self.project.is_none() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(
-                            "Open a folder containing locale directories (e.g. en-US/, fr/)",
-                        )
-                        .weak(),
-                    );
-                });
-            } else if let Some(project) = &self.project {
-                let root = project.root().display().to_string();
-                let source = project.source_locale().to_string();
-                let saved = project.has_saved_source_locale();
-                ui.horizontal(|ui| {
-                    // Frameless navigation tabs first (fixed width), then
-                    // the truncating path in whatever remains.
-                    for view in [View::Detail, View::Table, View::Dashboard] {
-                        if nav_tab(ui, view.label(), self.view == view).clicked() {
-                            self.view = view;
-                        }
-                    }
-                    ui.separator();
-                    let available = ui.available_width();
-                    // Reserve room for the trailing source note (shown
-                    // only when unsaved) so the truncated path can
-                    // never run underneath it.
-                    let reserve = if saved {
-                        0.0
-                    } else {
-                        (170.0_f32).min(available * 0.4)
-                    };
-                    let path_width = (available - reserve).max(0.0);
-                    ui.scope(|ui| {
-                        ui.set_max_width(path_width);
-                        ui.add(Label::new(RichText::new(root).weak().size(12.0)).truncate());
-                    });
-                    if !saved {
-                        ui.label(
-                            RichText::new(format!("source {source} not remembered"))
-                                .weak()
-                                .size(11.0),
-                        );
-                    }
-                });
-            }
-        });
-    }
-
     fn banners(&mut self, ui: &mut Ui) {
         // Borderless: one quiet colored line each, no filled boxes.
         if let Some(error) = self.error.clone() {
             let mut dismiss = false;
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(&error)
-                        .color(Color32::from_rgb(192, 45, 38))
-                        .size(12.0),
-                );
+                ui.label(RichText::new(&error).color(MISSING).size(12.0));
                 if ui
                     .add(egui::Button::new("Dismiss").frame(false).small())
                     .clicked()
@@ -889,11 +799,7 @@ impl FluentEditorApp {
         if let Some(notice) = self.notice.clone() {
             let mut dismiss = false;
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(&notice)
-                        .color(Color32::from_rgb(30, 142, 62))
-                        .size(12.0),
-                );
+                ui.label(RichText::new(&notice).color(APPROVED).size(12.0));
                 if ui
                     .add(egui::Button::new("Dismiss").frame(false).small())
                     .clicked()
@@ -911,18 +817,16 @@ impl FluentEditorApp {
         self.banners(ui);
         ui.vertical_centered(|ui| {
             ui.add_space(48.0);
-            ui.label(RichText::new("Fluent Editor").strong().size(26.0));
-            ui.label(
-                RichText::new(
-                    "A local-first desktop editor for Mozilla Fluent (.ftl) translation catalogs.",
-                )
-                .weak()
-                .size(13.0),
-            );
+            ui.label(bold("Fluent Editor", 28.0, INK));
+            ui.label(text(
+                "A local-first desktop editor for Mozilla Fluent (.ftl) translation catalogs.",
+                14.0,
+                MUTED,
+            ));
             ui.add_space(18.0);
             if ui
                 .add(
-                    egui::Button::new(RichText::new("Open a project folder…").size(14.0))
+                    egui::Button::new(semi("Open a project folder…", 14.0, egui::Color32::WHITE))
                         .fill(ACCENT),
                 )
                 .clicked()
@@ -933,7 +837,7 @@ impl FluentEditorApp {
             // Plain layout sketch (no box), fitted to the window.
             ui.scope(|ui| {
                 ui.set_width(ui.available_width().clamp(0.0, 460.0));
-                ui.label(RichText::new("Expected layout").weak().size(11.0));
+                ui.label(text("EXPECTED LAYOUT", 11.0, MUTED));
                 for line in [
                     "your-project/",
                     "  locales/            (or l10n/, or the root itself)",
@@ -941,18 +845,16 @@ impl FluentEditorApp {
                     "    fr/app.ftl      <- translations",
                     "    de/",
                 ] {
-                    ui.label(RichText::new(line).monospace().weak().size(12.0));
+                    ui.label(RichText::new(line).monospace().color(MUTED).size(12.0));
                 }
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(
-                        "Locale folders are detected automatically and missing \
-                         translations fall back to the source. Nothing leaves \
-                         your machine.",
-                    )
-                    .weak()
-                    .size(12.0),
-                );
+                ui.label(text(
+                    "Locale folders are detected automatically and missing \
+                     translations fall back to the source. Nothing leaves \
+                     your machine.",
+                    12.0,
+                    MUTED,
+                ));
             });
         });
     }
@@ -965,8 +867,8 @@ impl FluentEditorApp {
         self.banners(ui);
         match self.view {
             View::Table => self.table_view(ui),
-            View::Dashboard => self.dashboard_view(ui),
-            View::Detail => {
+            View::Overview => self.overview_view(ui),
+            View::Editor => {
                 self.ensure_drafts();
                 let rows = self.visible_rows();
                 self.editor_header(ui, &rows);
