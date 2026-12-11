@@ -45,11 +45,15 @@ Single crate, two targets:
     effective `TranslationStatus` (validation + approval), per-locale/
     per-file stats, and the multilingual table model (`table_rows`,
     `filter_table_rows`, `sort_table_rows`, `apply_table_edit`).
-  - `src/metadata.rs` — per-project `.fluent-editor/` storage, kept
-    strictly separate from catalogs: remembered source locale
-    (`project.meta`), approval fingerprints + untranslated-seed records
-    (`state.tsv`). Stable FNV-1a hashing (never `DefaultHasher` — its
-    output may change across Rust versions), lenient parsing.
+  - `src/metadata.rs` — metadata storage, kept strictly separate from
+    catalogs: remembered source locale (`.fluent-editor/project.meta`),
+    untranslated-seed records (`.fluent-editor/state.tsv`), and
+    approvals as deterministic per-catalog JSON files next to each
+    catalog (`app.ftl` → `app.approvals.json`, message-ID-keyed
+    source/translation hashes, schema-versioned for future GitHub
+    sync — no timestamps/absolute paths). Stable FNV-1a hashing (never
+    `DefaultHasher` — its output may change across Rust versions),
+    lenient hand-rolled JSON parsing, legacy TSV approval migration.
 - **`src/main.rs` + `src/ui/` → binary (egui front-end)**
   - CLI parsing (`--project`, positional dir, `--help/--version`), then
     `eframe::run_native` with the wgpu renderer (no glow feature).
@@ -88,14 +92,18 @@ don't reimplement catalog logic in widgets.
    not `unwrap()`s. (Unit tests may unwrap.)
 6. **No network/secrets.** Nothing phones home; the screenshot feature
    is the only optional extra and is off by default.
-7. **Review state lives outside the catalogs.** Approvals and
-   untranslated-seed records go in `.fluent-editor/state.tsv` (via
-   `metadata.rs`), never into `.ftl` files. An approval is current
-   only while its stored target *and* source fingerprints match;
-   edits demote it to Needs Review automatically — don't delete the
-   record, the hash comparison is the invalidation. Seeds are honored
-   on load only while the target text still equals the source text,
-   so they self-expire after external edits. New languages must start
+7. **Review state lives outside the catalogs.** Approvals go in
+   per-catalog `*.approvals.json` files (via `metadata.rs`), seeds in
+   `.fluent-editor/state.tsv` — never into `.ftl` files. An approval
+   is current only while its stored translation *and* source hashes
+   match; edits on either side demote it to Needs Review
+   automatically — don't delete the record, the hash comparison is
+   the invalidation. **Identical source/target text counts as
+   untranslated (Missing) until a current approval backs it**
+   (terms exempt); `keep_source_and_approve` is the explicit escape
+   hatch for intentionally identical strings. Seeds are honored on
+   load only while the target text still equals the source text, so
+   they self-expire after external edits. New languages must start
    at 0% translated *and stay there across reopens* (seed regression
    guard in `tests/project.rs`).
 

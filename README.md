@@ -35,10 +35,15 @@ in exactly the format they already have.
   edges), a source-column toggle and per-language visibility controls.
 - **Approvals & review** — messages distinguish *Missing*, *Translated*,
   *Approved* and *Needs Review*. Approving records the exact
-  source+translation fingerprints in `.fluent-editor/state.tsv`
-  (separate from the `.ftl` catalogs, saved immediately); editing
-  either side afterwards automatically demotes the message to
-  *Needs Review* until it's approved again.
+  source+translation content hashes in a Git-friendly JSON file next
+  to each catalog (`fr/app.ftl` → `fr/app.approvals.json` — separate
+  from the `.ftl` files, saved immediately, deterministic so diffs
+  stay clean and a future GitHub sync can carry them); editing either
+  side afterwards automatically demotes the message to
+  *Needs Review* until it's approved again. Text **identical to the
+  source** counts as untranslated until explicitly approved — use
+  **Keep source text & approve** for strings that are intentionally
+  the same in every locale.
 - **Search & filters** — full-text search over ids, source text,
   translations and comments, plus *Missing / Invalid / Translated /
   Approved / Needs Review* status filters.
@@ -80,17 +85,21 @@ your-project/
   locales/              (or l10n/, i18n/, or the project root itself)
     en-US/app.ftl       <- source catalogs
     fr/app.ftl          <- translations (absent messages fall back to source)
+    fr/app.approvals.json <- approval hashes for fr/app.ftl (per catalog)
     de/…
   .fluent-editor/         <- per-project editor metadata (not Fluent):
     project.meta            remembered source locale
-    state.tsv               approval records + untranslated seeds
+    state.tsv               untranslated seed records
 ```
 
-The `.fluent-editor/` directory is local bookkeeping only — no
-translation content lives there, and the catalogs remain pure Fluent.
-Committing it shares source-locale choice and approvals with your
-team; ignoring it (add `.fluent-editor/` to `.gitignore`) keeps them
-per-machine. Either way the editor recreates it when needed.
+Approvals live in the per-catalog `*.approvals.json` files (message-ID
+keyed source/translation hashes, schema-versioned — designed so a
+future GitHub synchronization can carry them without format changes);
+committing those files shares approvals with your team, deleting one
+simply drops that catalog's approvals. The `.fluent-editor/`
+directory is the remaining local bookkeeping — no translation content
+lives there, and the catalogs remain pure Fluent. Either way the
+editor recreates missing metadata when needed.
 
 CLI:
 
@@ -138,9 +147,10 @@ src/
   project.rs        discovery of locales, progress, language creation,
                     atomic + conflict-checked saving, effective
                     (approval-aware) message statuses, table model
-  metadata.rs       per-project `.fluent-editor/` storage: remembered
-                    source locale, approval fingerprints, untranslated
-                    seeds (stable hashing, lenient parsing)
+  metadata.rs       project metadata storage: remembered source locale
+                    (`.fluent-editor/project.meta`), untranslated seeds
+                    (`state.tsv`), per-catalog approval JSON files
+                    (stable hashing, lenient parsing, TSV migration)
   ui/               egui front-end (binary only)
     app.rs          state, layout, actions
     sidebar.rs      locales / files / progress
@@ -156,10 +166,10 @@ Status definitions:
 
 | Status | Meaning |
 | --- | --- |
-| **Missing** | Absent, cleared, or still an untranslated copy of the source (including a freshly created language's scaffolded copies, tracked persistently). |
+| **Missing** | Absent, cleared, still an untranslated copy of the source (including a freshly created language's scaffolded copies, tracked persistently), or present but **identical to the source** without an approval backing it. |
 | **Invalid** | Present, but has validation errors (e.g. dropped placeholder). |
-| **Translated** | Present, non-empty, no validation errors (warnings allowed), not yet approved. |
-| **Approved** | Translated, and the stored approval fingerprints still match the current source and translation text exactly. |
+| **Translated** | Present, non-empty, different from the source, no validation errors (warnings allowed), not yet approved. |
+| **Approved** | Present and valid, and the stored approval hashes still match the current source and translation text exactly. Intentionally identical text reaches this state via **Keep source text & approve**. |
 | **Needs Review** | Was approved, but the translation or its source changed since — the approval no longer covers this text. |
 
 Terms (`-brand-name`) are editable but excluded from progress counts —
