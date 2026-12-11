@@ -59,7 +59,7 @@ Single crate, two targets:
     `eframe::run_native` with the wgpu renderer (no glow feature).
   - `app.rs` state/layout/actions, `sidebar.rs`, `editor.rs` (detailed
     editor, keeps approval controls), `table.rs` (multilingual table),
-    `dashboard.rs` (statistics), `layout.rs` (column allocation),
+    `overview.rs` (statistics), `layout.rs` (column allocation),
     `dialogs.rs`, `theme.rs`.
 
 Keep new catalog/project behavior in the library and cover it with tests

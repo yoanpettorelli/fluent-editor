@@ -19,20 +19,26 @@ in exactly the format they already have.
 - **Project opening** — native directory picker (or pass a folder on the
   command line), with automatic detection of `locales/`, `l10n/`, `i18n/`
   containers, root-level locale directories, and single-locale folders.
-- **Sidebar** — source-locale picker, language list with translation
-  progress bars and counts, and a file list flagging missing files,
-  unsaved changes and parse errors. The source locale you pick is
-  **remembered per project** (you're asked once, on first opening an
-  unsaved project) and restored on every reopen.
-- **Side-by-side editing** — source catalog on the left (read-only),
-  your translation on the right, per message value and per attribute.
-- **Dashboard** — global translation and approval statistics per
-  language and per catalog file, with summary cards and drill-in
-  actions.
-- **Multilingual table** — message keys as rows, languages as columns,
-  for the selected file: inline value editing, search and status
-  filtering, five sort orders, resizable columns (drag the header
-  edges), a source-column toggle and per-language visibility controls.
+- **Sidebar** — Overview/Editor/Table navigation, a language list
+  with Translated/Approved mini bars, the source-locale picker, and
+  a file list flagging missing files, unsaved changes and parse
+  errors. The source locale you pick is **remembered per project**
+  (you're asked once, on first opening an unsaved project) and
+  restored on every reopen.
+- **Message editor** — search and status chips over a message list;
+  the detail view shows the source text (read-only) above your
+  translation field, per message value and per attribute, with live
+  placeholder/plural validation.
+- **Overview** — headline translation status for one language,
+  summary tiles (languages, catalog files, approved, needs review)
+  and per-file Translated/Approved progress; clicking a file opens
+  it in the editor.
+- **Multilingual table** — message keys as rows, languages as
+  columns, across all catalog files (or one file via the *All files*
+  filter): per-language header progress, inline value editing,
+  search and status filtering, five sort orders, resizable columns
+  (drag the header edges), a source-column toggle and per-language
+  visibility controls in the *Languages* menu.
 - **Approvals & review** — messages distinguish *Missing*, *Translated*,
   *Approved* and *Needs Review*. Approving records the exact
   source+translation content hashes in a Git-friendly JSON file next
@@ -153,11 +159,11 @@ src/
                     (stable hashing, lenient parsing, TSV migration)
   ui/               egui front-end (binary only)
     app.rs          state, layout, actions
-    sidebar.rs      locales / files / progress
-    editor.rs       side-by-side message editor (+ approvals)
+    sidebar.rs      navigation / locales / files / actions
+    editor.rs       message editor view (+ approvals)
     table.rs        editable multilingual table view
-    dashboard.rs    per-language / per-file statistics dashboard
-    layout.rs       column-width allocation shared by table/dashboard
+    overview.rs     overview headline, tiles and per-file progress
+    layout.rs       column-width allocation shared by table/overview
     dialogs.rs      new-language, source-picker & confirmation modals
   main.rs           CLI + eframe startup (wgpu renderer)
 ```
