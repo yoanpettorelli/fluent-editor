@@ -3,21 +3,20 @@
 //! filter is set), as in the mockup's global table.
 //!
 //! Cells show a status dot plus the translation text; double-clicking
-//! (or the quiet *Edit* action) opens an inline editor for the value
-//! part. Complex entries (attributes, selects) remain fully editable
-//! in the detailed message editor — the table edits only the value,
+//! a cell opens an inline editor for the value part. Approvals live
+//! only in the Editor view (one logical location for them). Complex
+//! entries (attributes, selects) remain fully editable in the
+//! detailed message editor — the table edits only the value,
 //! preserving attributes. Column widths are resizable via drag
 //! handles in the header and are fitted to the panel with
 //! [`super::layout::allocate_column_widths`] so the grid can never
-//! overlap itself. Approving stays available per cell as a small
-//! text action (the mockup moves it to the Editor view; existing
-//! behavior is preserved here).
+//! overlap itself.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Align2, ComboBox, CornerRadius, FontFamily, FontId, Label, PopupCloseBehavior,
-    ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
+    self, ComboBox, CornerRadius, FontFamily, FontId, Label, PopupCloseBehavior, ScrollArea, Sense,
+    Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 
 use fluent_editor::catalog::EntryKey;
@@ -34,7 +33,6 @@ use super::theme::{
 
 const KEY_COLUMN: &str = "__key";
 const SOURCE_COLUMN: &str = "__source";
-const ADD_COLUMN: &str = "__add_language";
 const HEADER_HEIGHT: f32 = 72.0;
 const ROW_HEIGHT: f32 = 56.0;
 const EDITING_ROW_HEIGHT: f32 = 136.0;
@@ -43,7 +41,6 @@ fn default_width(id: &str) -> f32 {
     match id {
         KEY_COLUMN => 280.0,
         SOURCE_COLUMN => 220.0,
-        ADD_COLUMN => 150.0,
         _ => 220.0,
     }
 }
@@ -52,7 +49,6 @@ fn min_width(id: &str) -> f32 {
     match id {
         KEY_COLUMN => 170.0,
         SOURCE_COLUMN => 150.0,
-        ADD_COLUMN => 118.0,
         _ => 170.0,
     }
 }
@@ -84,9 +80,6 @@ struct TableEditRequest {
 enum CellAction {
     None,
     StartEdit(TableEditRequest),
-    Approve(String, PathBuf, EntryKey),
-    Revoke(String, PathBuf, EntryKey),
-    KeepAndApprove(String, PathBuf, EntryKey),
     OpenDetail(PathBuf, String),
 }
 
@@ -197,14 +190,14 @@ impl FluentEditorApp {
         );
         ui.add_space(10.0);
 
-        // Column set: key, optional source, visible target locales,
-        // and the "+ Language" column at the right edge.
+        // Column set: key, optional source, visible target locales.
+        // (Creating a language lives in the sidebar's LANGUAGES
+        // section — the single location for that action.)
         let mut col_ids: Vec<String> = vec![KEY_COLUMN.to_string()];
         if self.table_show_source {
             col_ids.push(SOURCE_COLUMN.to_string());
         }
         col_ids.extend(visible.iter().cloned());
-        col_ids.push(ADD_COLUMN.to_string());
 
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
@@ -221,7 +214,6 @@ impl FluentEditorApp {
         let mins: Vec<f32> = col_ids.iter().map(|id| min_width(id)).collect();
         let widths = allocate_column_widths(&desired, &mins, (avail_w - spacing - 4.0).max(0.0));
 
-        let mut add_language = false;
         let (card_rect, _) = ui.allocate_exact_size(vec2(avail_w, avail_h), Sense::hover());
         paint_card(ui.painter(), &card_rect);
         let mut card_ui = ui.new_child(UiBuilder::new().max_rect(card_rect));
@@ -249,7 +241,6 @@ impl FluentEditorApp {
                 header_progress: &header_progress,
                 source_code: &source_code,
             },
-            &mut add_language,
         );
         card_ui.painter().hline(
             card_rect.x_range(),
@@ -302,10 +293,6 @@ impl FluentEditorApp {
                     }
                 }
             });
-        if add_language {
-            self.show_new_language = true;
-            self.new_language_error = None;
-        }
     }
 
     fn table_toolbar(&mut self, ui: &mut Ui, data: &ToolbarData) {
@@ -458,7 +445,7 @@ impl FluentEditorApp {
         });
     }
 
-    fn table_header(&mut self, ui: &mut Ui, data: &HeaderData, add_language: &mut bool) {
+    fn table_header(&mut self, ui: &mut Ui, data: &HeaderData) {
         let HeaderData {
             col_ids,
             widths,
@@ -490,30 +477,6 @@ impl FluentEditorApp {
                             ui.label(text("Source", 11.0, MUTED));
                         });
                     }
-                    ADD_COLUMN => {
-                        // Dashed "+ Language" button opening the
-                        // new-language dialog.
-                        let btn_rect = egui::Rect::from_min_size(
-                            pos2(cell_rect.left() + 16.0, cell_rect.center().y - 18.0),
-                            vec2((width - 32.0).max(0.0), 36.0),
-                        );
-                        let response = ui.interact(
-                            btn_rect,
-                            ui.scope_id().with("add-language"),
-                            Sense::click(),
-                        );
-                        if response.clicked() {
-                            *add_language = true;
-                        }
-                        dashed_rect(ui.painter(), btn_rect, MUTED);
-                        ui.painter().text(
-                            btn_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "+ Language",
-                            FontId::new(13.0, semibold_family()),
-                            MUTED,
-                        );
-                    }
                     locale => {
                         if let Some(pos) = visible.iter().position(|c| c == locale) {
                             let progress = header_progress.get(pos).copied().unwrap_or_default();
@@ -536,38 +499,35 @@ impl FluentEditorApp {
                         }
                     }
                 }
-                // Column resize drag handle at the right edge
-                // (every column except the "+ Language" one).
-                if id.as_str() != ADD_COLUMN {
-                    let drag_rect = egui::Rect::from_min_size(
-                        pos2(cell_rect.right() - 5.0, cell_rect.top()),
-                        vec2(10.0, HEADER_HEIGHT),
+                // Column resize drag handle at the right edge.
+                let drag_rect = egui::Rect::from_min_size(
+                    pos2(cell_rect.right() - 5.0, cell_rect.top()),
+                    vec2(10.0, HEADER_HEIGHT),
+                );
+                let mut drag_ui = ui.new_child(UiBuilder::new().max_rect(drag_rect));
+                let (_, response) =
+                    drag_ui.allocate_exact_size(vec2(10.0, HEADER_HEIGHT), Sense::drag());
+                if response.hovered() || response.dragged() {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            pos2(cell_rect.right() - 1.5, cell_rect.top()),
+                            vec2(3.0, HEADER_HEIGHT),
+                        ),
+                        1.0,
+                        ACCENT,
                     );
-                    let mut drag_ui = ui.new_child(UiBuilder::new().max_rect(drag_rect));
-                    let (_, response) =
-                        drag_ui.allocate_exact_size(vec2(10.0, HEADER_HEIGHT), Sense::drag());
-                    if response.hovered() || response.dragged() {
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(
-                                pos2(cell_rect.right() - 1.5, cell_rect.top()),
-                                vec2(3.0, HEADER_HEIGHT),
-                            ),
-                            1.0,
-                            ACCENT,
-                        );
-                    }
-                    if response.dragged() {
-                        let current = self
-                            .table_column_widths
-                            .get(id)
-                            .copied()
-                            .unwrap_or_else(|| default_width(id));
-                        let updated = (current + response.drag_delta().x).clamp(60.0, 700.0);
-                        self.table_column_widths.insert(id.clone(), updated);
-                    }
-                    if response.double_clicked() {
-                        self.table_column_widths.remove(id);
-                    }
+                }
+                if response.dragged() {
+                    let current = self
+                        .table_column_widths
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| default_width(id));
+                    let updated = (current + response.drag_delta().x).clamp(60.0, 700.0);
+                    self.table_column_widths.insert(id.clone(), updated);
+                }
+                if response.double_clicked() {
+                    self.table_column_widths.remove(id);
                 }
             }
         });
@@ -642,9 +602,6 @@ impl FluentEditorApp {
                             }
                         }
                     }
-                    ADD_COLUMN => {
-                        let _ = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-                    }
                     locale => {
                         let Some(cell_data) = row.cells.get(locale) else {
                             continue;
@@ -665,11 +622,6 @@ impl FluentEditorApp {
                 self.editing_table_text = request.text;
                 self.editing_table_error = None;
                 self.editing_table_focus_pending = true;
-            }
-            CellAction::Approve(locale, rel, key) => self.approve_from_table(&locale, &rel, &key),
-            CellAction::Revoke(locale, rel, key) => self.revoke_from_table(&locale, &rel, &key),
-            CellAction::KeepAndApprove(locale, rel, key) => {
-                self.keep_source_from_table(&locale, &rel, &key)
             }
             CellAction::OpenDetail(rel, key_display) => {
                 self.selected_file = Some(rel);
@@ -710,109 +662,43 @@ impl FluentEditorApp {
         locale: &str,
         cell: &TableCell,
     ) -> CellAction {
-        #[derive(Clone, Copy)]
-        enum Extra {
-            Edit,
-            Approve,
-            Revoke,
-            Keep,
-        }
+        // One line per cell: status dot + text. Double-click edits
+        // the value; approvals live in the Editor view only.
         let mut action = CellAction::None;
         let can_edit = row.source_has_value;
-        // Small text actions sharing the cell's single line (the
-        // mockup row height only fits one line); the text truncates
-        // to whatever width remains.
-        let mut extras: Vec<(&str, egui::Color32, Extra)> = Vec::new();
-        if can_edit {
-            extras.push(("Edit", MUTED, Extra::Edit));
-        }
-        match cell.status {
-            TranslationStatus::Translated | TranslationStatus::NeedsReview => {
-                extras.push(("Approve", ACCENT, Extra::Approve));
-            }
-            TranslationStatus::Approved => {
-                extras.push(("Revoke", MUTED, Extra::Revoke));
-            }
-            TranslationStatus::Missing if cell.identical => {
-                extras.push(("Keep source & approve", ACCENT, Extra::Keep));
-            }
-            TranslationStatus::Missing | TranslationStatus::Invalid => {}
-        }
-        let action_font = FontId::new(11.5, semibold_family());
-        let actions_w: f32 = extras
-            .iter()
-            .map(|(label, _, _)| measure(ui, label, &action_font) + 20.0)
-            .sum::<f32>()
-            + 8.0 * extras.len().saturating_sub(1) as f32;
-
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
             ui.painter()
                 .circle_filled(rect.center(), 4.0, translation_status_color(cell.status));
-            let text_w = if extras.is_empty() {
-                ui.available_width()
+            if cell.text.is_empty() {
+                ui.label(text("—", 13.0, MUTED));
             } else {
-                (ui.available_width() - actions_w - 8.0).max(36.0)
-            };
-            ui.scope(|ui| {
-                ui.set_max_width(text_w);
-                if cell.text.is_empty() {
-                    ui.label(text("—", 13.0, MUTED));
+                let response = ui.add(
+                    Label::new(text(cell.text.clone(), 13.0, INK))
+                        .truncate()
+                        .sense(Sense::click()),
+                );
+                let double_clicked = response.double_clicked();
+                response.on_hover_text(if can_edit {
+                    format!(
+                        "{}: {} — double-click to edit the value (attributes stay intact)",
+                        cell.status.label(),
+                        cell.text
+                    )
                 } else {
-                    let response = ui.add(
-                        Label::new(text(cell.text.clone(), 13.0, INK))
-                            .truncate()
-                            .sense(Sense::click()),
-                    );
-                    let double_clicked = response.double_clicked();
-                    response.on_hover_text(if can_edit {
-                        format!(
-                            "{}: {} — double-click to edit the value (attributes stay intact)",
-                            cell.status.label(),
-                            cell.text
-                        )
-                    } else {
-                        format!(
-                            "{}: {} — attributes-only or target-only entry; edit in the detailed editor",
-                            cell.status.label(),
-                            cell.text
-                        )
+                    format!(
+                        "{}: {} — attributes-only or target-only entry; edit in the detailed editor",
+                        cell.status.label(),
+                        cell.text
+                    )
+                });
+                if can_edit && double_clicked {
+                    action = CellAction::StartEdit(TableEditRequest {
+                        locale: locale.to_string(),
+                        rel: row.relative_path.clone(),
+                        key: row.key.clone(),
+                        text: cell.text.clone(),
                     });
-                    if can_edit && double_clicked {
-                        action = CellAction::StartEdit(TableEditRequest {
-                            locale: locale.to_string(),
-                            rel: row.relative_path.clone(),
-                            key: row.key.clone(),
-                            text: cell.text.clone(),
-                        });
-                    }
-                }
-            });
-            for (label, color, kind) in &extras {
-                if ghost_button(ui, label, *color).clicked() {
-                    action = match kind {
-                        Extra::Edit => CellAction::StartEdit(TableEditRequest {
-                            locale: locale.to_string(),
-                            rel: row.relative_path.clone(),
-                            key: row.key.clone(),
-                            text: cell.text.clone(),
-                        }),
-                        Extra::Approve => CellAction::Approve(
-                            locale.to_string(),
-                            row.relative_path.clone(),
-                            row.key.clone(),
-                        ),
-                        Extra::Revoke => CellAction::Revoke(
-                            locale.to_string(),
-                            row.relative_path.clone(),
-                            row.key.clone(),
-                        ),
-                        Extra::Keep => CellAction::KeepAndApprove(
-                            locale.to_string(),
-                            row.relative_path.clone(),
-                            row.key.clone(),
-                        ),
-                    };
                 }
             }
         });
@@ -906,42 +792,6 @@ impl FluentEditorApp {
             }
         }
     }
-
-    fn approve_from_table(&mut self, locale: &str, rel: &Path, key: &EntryKey) {
-        let result = self.project.as_mut().map(|p| p.approve(locale, rel, key));
-        match result {
-            Some(Ok(())) => {}
-            Some(Err(err)) => self.error = Some(err.to_string()),
-            None => {}
-        }
-    }
-
-    fn keep_source_from_table(&mut self, locale: &str, rel: &Path, key: &EntryKey) {
-        let result = self
-            .project
-            .as_mut()
-            .map(|p| p.keep_source_and_approve(locale, rel, key));
-        match result {
-            Some(Ok(())) => {
-                self.editing_table_cell = None;
-                self.drafts = None;
-            }
-            Some(Err(err)) => self.error = Some(err.to_string()),
-            None => {}
-        }
-    }
-
-    fn revoke_from_table(&mut self, locale: &str, rel: &Path, key: &EntryKey) {
-        let result = self
-            .project
-            .as_mut()
-            .map(|p| p.revoke_approval(locale, rel, key));
-        match result {
-            Some(Ok(())) => {}
-            Some(Err(err)) => self.error = Some(err.to_string()),
-            None => {}
-        }
-    }
 }
 
 /// Allocate a fixed cell and return a child Ui inset by the given
@@ -957,40 +807,4 @@ fn cell_ui(ui: &mut Ui, width: f32, height: f32, pad_x: f32, pad_y: f32) -> Ui {
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     )
-}
-
-/// Small frameless text action used inside table cells.
-fn ghost_button(ui: &mut Ui, label: &str, color: egui::Color32) -> egui::Response {
-    ui.add(
-        egui::Button::new(semi(label, 11.5, color))
-            .frame(false)
-            .small(),
-    )
-}
-
-/// Dashed rectangle stroke (egui strokes have no dash pattern).
-fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let stroke = Stroke::new(1.0, color);
-    let dash = 4.0;
-    let gap = 3.0;
-    let hline = |y: f32, x0: f32, x1: f32| {
-        let mut x = x0;
-        while x < x1 {
-            let end = (x + dash).min(x1);
-            painter.line_segment([pos2(x, y), pos2(end, y)], stroke);
-            x += dash + gap;
-        }
-    };
-    let vline = |x: f32, y0: f32, y1: f32| {
-        let mut y = y0;
-        while y < y1 {
-            let end = (y + dash).min(y1);
-            painter.line_segment([pos2(x, y), pos2(x, end)], stroke);
-            y += dash + gap;
-        }
-    };
-    hline(rect.top(), rect.left(), rect.right());
-    hline(rect.bottom(), rect.left(), rect.right());
-    vline(rect.left(), rect.top(), rect.bottom());
-    vline(rect.right(), rect.top(), rect.bottom());
 }

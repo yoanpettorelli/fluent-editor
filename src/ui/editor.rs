@@ -387,24 +387,6 @@ impl FluentEditorApp {
                         self.status_pills(ui, &snap, syntax_error.is_some());
                     });
                 });
-                // Quiet extra badges (term / copied / warnings).
-                let mut badges: Vec<String> = Vec::new();
-                if snap.key.is_term() {
-                    badges.push("term".to_string());
-                }
-                if !snap.copied_parts.is_empty() {
-                    badges.push("copied from source".to_string());
-                }
-                if snap.validation.has_warnings() && syntax_error.is_none() {
-                    badges.push("check warnings".to_string());
-                }
-                if !badges.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for badge in &badges {
-                            ui.label(text(badge, 11.0, MUTED));
-                        }
-                    });
-                }
                 if let Some(error) = &syntax_error {
                     ui.label(semi(format!("Syntax error: {error}"), 12.5, MISSING));
                 }
@@ -433,16 +415,6 @@ impl FluentEditorApp {
                     if let Some(index) = position {
                         if ui
                             .add_enabled(
-                                index > 0,
-                                egui::Button::new(semi("Previous", 13.0, INK)),
-                            )
-                            .clicked()
-                        {
-                            self.selected_entry = Some(rows[index - 1].key.to_string());
-                            self.drafts = None;
-                        }
-                        if ui
-                            .add_enabled(
                                 index + 1 < rows.len(),
                                 egui::Button::new(semi("Next message", 13.0, INK)),
                             )
@@ -458,12 +430,6 @@ impl FluentEditorApp {
                         ));
                     }
                 });
-                ui.add_space(8.0);
-                ui.label(text(
-                    "Valid edits apply immediately; Save all (Ctrl/Cmd+S) writes files.",
-                    11.0,
-                    MUTED,
-                ));
             });
     }
 
@@ -544,11 +510,6 @@ impl FluentEditorApp {
             |label: &str| egui::Button::new(semi(label, 13.0, egui::Color32::WHITE)).fill(ACCENT);
         ui.horizontal_wrapped(|ui| match snap.translation_status {
             TranslationStatus::Approved => {
-                ui.label(text(
-                    "Approval current for this exact text.",
-                    12.5,
-                    APPROVED,
-                ));
                 if ui
                     .add(egui::Button::new(semi("Revoke", 13.0, INK)))
                     .clicked()
@@ -561,7 +522,6 @@ impl FluentEditorApp {
                 }
             }
             TranslationStatus::NeedsReview => {
-                ui.label(text("Changed since approval — needs review.", 12.5, REVIEW));
                 if ui.add(accent_button("Approve current text")).clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
@@ -600,13 +560,9 @@ impl FluentEditorApp {
                     }
                 }
             }
-            TranslationStatus::Missing | TranslationStatus::Invalid => {
-                ui.label(text(
-                    "Approve becomes available once this message is translated and valid.",
-                    12.5,
-                    MUTED,
-                ));
-            }
+            // No approval action until translated and valid; the
+            // status pill above already says Missing/Invalid.
+            TranslationStatus::Missing | TranslationStatus::Invalid => {}
         });
     }
 
