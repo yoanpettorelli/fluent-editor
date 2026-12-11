@@ -213,6 +213,15 @@ impl FluentEditorApp {
         if let Some(path) = initial_project {
             app.open_path(&path);
         }
+        // Docs tooling (screenshot feature only): allow capturing the
+        // table/dashboard views for documentation via
+        // FLUENT_EDITOR_VIEW=table|dashboard.
+        #[cfg(feature = "screenshot")]
+        match std::env::var("FLUENT_EDITOR_VIEW").ok().as_deref() {
+            Some("table") => app.view = View::Table,
+            Some("dashboard") => app.view = View::Dashboard,
+            _ => {}
+        }
         app
     }
 
