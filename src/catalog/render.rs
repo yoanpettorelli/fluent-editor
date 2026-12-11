@@ -230,10 +230,15 @@ fn render_surgical(file: &CatalogFile) -> Result<String, RenderError> {
     let current_keys = file.entry_keys();
     let mut insertions: HashMap<usize, Vec<Vec<String>>> = HashMap::new();
     let mut eof_blocks: Vec<Vec<String>> = Vec::new();
-    for key in file.modified_keys() {
-        if file.loaded_keys().contains(key) {
-            continue;
-        }
+    // Iterate new entries in working-AST order, not modified-set order:
+    // the set sorts by id, which would append/splice multiple inserted
+    // entries out of order (and then fail verification).
+    let new_keys: Vec<EntryKey> = current_keys
+        .iter()
+        .filter(|key| file.modified_keys().contains(key) && !file.loaded_keys().contains(key))
+        .cloned()
+        .collect();
+    for key in &new_keys {
         let Some(entry) = file.get_entry(key) else {
             continue;
         };
@@ -441,6 +446,35 @@ mod tests {
         set(&mut file, &source, "a", "One");
         let rendered = render_file(&file).unwrap();
         assert!(rendered.contains("b    =    Dos\n"), "{rendered:?}");
+    }
+
+    #[test]
+    fn multiple_inserted_entries_keep_ast_order() {
+        // Regression: insertions used to iterate the id-sorted modified
+        // set, so appending "ok" then the "-brand-name" term rendered
+        // them out of order and verification refused the save.
+        let source = parse("hello = Hello\nok = OK\n-brand-name = Aurora\n");
+        let mut file = parse("hello = Bonjour\n");
+        set(&mut file, &source, "ok", "OK");
+        file.apply_pattern_texts(
+            Some(&source),
+            &EntryKey::term("brand-name"),
+            &[(PatternPart::Value, "Aurora".to_string())],
+        )
+        .unwrap();
+        let rendered = render_file(&file).unwrap();
+        let pos_ok = rendered.find("ok = OK").unwrap();
+        let pos_term = rendered.find("-brand-name = Aurora").unwrap();
+        assert!(pos_ok < pos_term, "{rendered:?}");
+        assert_eq!(
+            file.entry_keys(),
+            crate::catalog::model::parse_ftl(&rendered)
+                .0
+                .body
+                .iter()
+                .filter_map(crate::catalog::model::entry_key)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
