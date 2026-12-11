@@ -900,7 +900,6 @@ impl FluentEditorApp {
                 self.editing_table_cell = None;
                 self.editing_table_error = None;
                 self.drafts = None;
-                self.notice = Some(format!("Updated {locale} translation for {key}."));
             }
             Err(message) => {
                 self.editing_table_error = Some(message);
@@ -911,9 +910,7 @@ impl FluentEditorApp {
     fn approve_from_table(&mut self, locale: &str, rel: &Path, key: &EntryKey) {
         let result = self.project.as_mut().map(|p| p.approve(locale, rel, key));
         match result {
-            Some(Ok(())) => {
-                self.notice = Some(format!("Approved {locale} translation for {key}."));
-            }
+            Some(Ok(())) => {}
             Some(Err(err)) => self.error = Some(err.to_string()),
             None => {}
         }
@@ -928,9 +925,6 @@ impl FluentEditorApp {
             Some(Ok(())) => {
                 self.editing_table_cell = None;
                 self.drafts = None;
-                self.notice = Some(format!(
-                    "Kept the source text and approved {locale} “{key}”."
-                ));
             }
             Some(Err(err)) => self.error = Some(err.to_string()),
             None => {}
@@ -943,9 +937,7 @@ impl FluentEditorApp {
             .as_mut()
             .map(|p| p.revoke_approval(locale, rel, key));
         match result {
-            Some(Ok(())) => {
-                self.notice = Some(format!("Revoked approval for {locale} “{key}”."));
-            }
+            Some(Ok(())) => {}
             Some(Err(err)) => self.error = Some(err.to_string()),
             None => {}
         }

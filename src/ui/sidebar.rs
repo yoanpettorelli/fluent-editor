@@ -9,14 +9,14 @@ use fluent_editor::project::Progress;
 
 use super::app::{FluentEditorApp, View};
 use super::theme::{
-    ACCENT, ACCENT_SOFT, INK, MUTED, ellipsize, locale_name, mini_bar, nav_item, section_title,
-    semi, status_color, text,
+    ACCENT, ACCENT_SOFT, INK, MISSING, MUTED, ellipsize, locale_name, mini_bar, nav_item,
+    section_title, semi, status_color, text,
 };
 
 /// Estimated height of the fixed actions block at the bottom of the
 /// sidebar (path label + two button rows + spacing); the files list
 /// scrolls in whatever space remains above it.
-const ACTIONS_HEIGHT: f32 = 118.0;
+const ACTIONS_HEIGHT: f32 = 134.0;
 
 fn fraction(numerator: usize, total: usize) -> f32 {
     if total == 0 {
@@ -109,11 +109,7 @@ impl FluentEditorApp {
                 {
                     let current = project.source_locale().to_string();
                     match project.set_source_locale(&current) {
-                        Ok(()) => {
-                            self.notice = Some(format!(
-                                "Source locale “{current}” remembered for this project."
-                            ));
-                        }
+                        Ok(()) => {}
                         Err(err) => self.error = Some(err.to_string()),
                     }
                 }
@@ -183,6 +179,32 @@ impl FluentEditorApp {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(4.0);
+        // Errors live here, with the project actions that produce
+        // them (no persistent banner over the views). Success needs
+        // no banner: Save's label, approval pills and the dialogs
+        // themselves show the result.
+        if let Some(error) = self.error.clone() {
+            let mut dismiss = false;
+            ui.horizontal(|ui| {
+                let response =
+                    ui.add(egui::Label::new(text(error.clone(), 11.5, MISSING)).truncate());
+                response.on_hover_text(error);
+                if ui
+                    .add(
+                        egui::Button::new(semi("✕", 11.0, MUTED))
+                            .frame(false)
+                            .small(),
+                    )
+                    .clicked()
+                {
+                    dismiss = true;
+                }
+            });
+            if dismiss {
+                self.error = None;
+            }
+            ui.add_space(4.0);
+        }
         let path_response =
             ui.add(egui::Label::new(text(root_label.clone(), 11.0, MUTED)).truncate());
         path_response.on_hover_text(root_label);

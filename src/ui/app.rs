@@ -15,7 +15,7 @@ use fluent_editor::catalog::{
 };
 use fluent_editor::project::Project;
 
-use super::theme::{ACCENT, APPROVED, BG, INK, MISSING, MUTED, SURFACE, bold, semi, text};
+use super::theme::{ACCENT, BG, INK, MISSING, MUTED, SURFACE, bold, semi, text};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusFilter {
@@ -112,7 +112,6 @@ pub fn needs_source_prompt(project: &Project, dismissed: &HashSet<PathBuf>) -> b
 
 pub struct FluentEditorApp {
     pub project: Option<Project>,
-    pub notice: Option<String>,
     pub error: Option<String>,
     pub target_locale: Option<String>,
     pub selected_file: Option<PathBuf>,
@@ -171,7 +170,6 @@ impl FluentEditorApp {
 
         let mut app = Self {
             project: None,
-            notice: None,
             error: None,
             target_locale: None,
             selected_file: None,
@@ -264,7 +262,6 @@ impl FluentEditorApp {
         match Project::open(path) {
             Ok(mut project) => {
                 self.reset_selection_for_project(&project);
-                let root = project.root().to_path_buf();
                 // Single-locale projects have nothing to choose: remember
                 // that sole locale immediately instead of prompting.
                 if project.locale_codes().len() == 1 && !project.has_saved_source_locale() {
@@ -280,11 +277,9 @@ impl FluentEditorApp {
                 self.project = Some(project);
                 self.pending_open = None;
                 self.error = None;
-                self.notice = Some(format!("Opened {}", root.display()));
             }
             Err(err) => {
                 self.error = Some(err.to_string());
-                self.notice = None;
             }
         }
     }
@@ -327,9 +322,6 @@ impl FluentEditorApp {
                         .find(|c| c != &source)
                         .or_else(|| project.locale_codes().into_iter().next());
                 }
-                self.notice = Some(format!(
-                    "Source locale “{choice}” remembered for this project."
-                ));
             }
             Err(err) => {
                 self.source_picker_error = Some(err.to_string());
@@ -395,27 +387,11 @@ impl FluentEditorApp {
         let Some(project) = self.project.as_mut() else {
             return;
         };
-        if self
-            .drafts
-            .as_ref()
-            .is_some_and(|d| d.syntax_error.is_some())
-        {
-            self.notice = Some(
-                "The current message has invalid edits that were not applied; \
-                 saving the last valid version of every file."
-                    .to_string(),
-            );
-        }
+        // Drafts with syntax errors were never applied, so this saves
+        // the last valid version of every file; the error itself is
+        // shown in the editor detail. Success is visible in the
+        // sidebar Save button ("Saved"), failures in the footer line.
         let report = project.save_all();
-        if !report.saved.is_empty() {
-            self.notice = Some(format!(
-                "Saved {} file{}.",
-                report.saved.len(),
-                if report.saved.len() == 1 { "" } else { "s" }
-            ));
-        } else if report.metadata_saved {
-            self.notice = Some("Saved project metadata.".to_string());
-        }
         if !report.problems.is_empty() {
             let lines: Vec<String> = report
                 .problems
@@ -763,42 +739,7 @@ impl eframe::App for FluentEditorApp {
 }
 
 impl FluentEditorApp {
-    fn banners(&mut self, ui: &mut Ui) {
-        // Borderless: one quiet colored line each, no filled boxes.
-        if let Some(error) = self.error.clone() {
-            let mut dismiss = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&error).color(MISSING).size(12.0));
-                if ui
-                    .add(egui::Button::new("Dismiss").frame(false).small())
-                    .clicked()
-                {
-                    dismiss = true;
-                }
-            });
-            if dismiss {
-                self.error = None;
-            }
-        }
-        if let Some(notice) = self.notice.clone() {
-            let mut dismiss = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&notice).color(APPROVED).size(12.0));
-                if ui
-                    .add(egui::Button::new("Dismiss").frame(false).small())
-                    .clicked()
-                {
-                    dismiss = true;
-                }
-            });
-            if dismiss {
-                self.notice = None;
-            }
-        }
-    }
-
     fn welcome(&mut self, ui: &mut Ui) {
-        self.banners(ui);
         ui.vertical_centered(|ui| {
             ui.add_space(48.0);
             ui.label(bold("Fluent Editor", 28.0, INK));
@@ -816,6 +757,23 @@ impl FluentEditorApp {
                 .clicked()
             {
                 self.open_project_flow();
+            }
+            if let Some(error) = self.error.clone() {
+                ui.add_space(12.0);
+                ui.scope(|ui| {
+                    ui.set_width(ui.available_width().clamp(0.0, 460.0));
+                    ui.label(text(error, 12.5, MISSING));
+                });
+                if ui
+                    .add(
+                        egui::Button::new(semi("Dismiss", 12.0, MUTED))
+                            .frame(false)
+                            .small(),
+                    )
+                    .clicked()
+                {
+                    self.error = None;
+                }
             }
             ui.add_space(28.0);
             // Plain layout sketch (no box), fitted to the window.
@@ -848,7 +806,6 @@ impl FluentEditorApp {
             self.welcome(ui);
             return;
         }
-        self.banners(ui);
         match self.view {
             View::Table => self.table_view(ui),
             View::Overview => self.overview_view(ui),

@@ -521,10 +521,7 @@ impl FluentEditorApp {
             {
                 let (rel2, target2) = (rel.clone(), snap.target_locale.clone());
                 match self.project.as_mut().unwrap().sync_file(&target2, &rel2) {
-                    Ok(added) => {
-                        self.notice = Some(format!(
-                            "Created the {target2} file structure ({added} messages copied, marked untranslated)."
-                        ));
+                    Ok(_) => {
                         self.drafts = None;
                     }
                     Err(err) => self.error = Some(err.to_string()),
@@ -558,12 +555,7 @@ impl FluentEditorApp {
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
                     match project.revoke_approval(&snap.target_locale, rel, &snap.key) {
-                        Ok(()) => {
-                            self.notice = Some(format!(
-                                "Revoked approval for {} “{}”.",
-                                snap.target_locale, snap.key
-                            ));
-                        }
+                        Ok(()) => {}
                         Err(err) => self.error = Some(err.to_string()),
                     }
                 }
@@ -574,12 +566,7 @@ impl FluentEditorApp {
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
                     match project.approve(&snap.target_locale, rel, &snap.key) {
-                        Ok(()) => {
-                            self.notice = Some(format!(
-                                "Approved {} translation for {}.",
-                                snap.target_locale, snap.key
-                            ));
-                        }
+                        Ok(()) => {}
                         Err(err) => self.error = Some(err.to_string()),
                     }
                 }
@@ -589,12 +576,7 @@ impl FluentEditorApp {
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
                     match project.approve(&snap.target_locale, rel, &snap.key) {
-                        Ok(()) => {
-                            self.notice = Some(format!(
-                                "Approved {} translation for {}.",
-                                snap.target_locale, snap.key
-                            ));
-                        }
+                        Ok(()) => {}
                         Err(err) => self.error = Some(err.to_string()),
                     }
                 }
@@ -613,10 +595,6 @@ impl FluentEditorApp {
                     match project.keep_source_and_approve(&snap.target_locale, rel, &snap.key) {
                         Ok(()) => {
                             self.drafts = None;
-                            self.notice = Some(format!(
-                                "Kept the source text and approved {} “{}”.",
-                                snap.target_locale, snap.key
-                            ));
                         }
                         Err(err) => self.error = Some(err.to_string()),
                     }

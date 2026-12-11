@@ -168,9 +168,6 @@ impl FluentEditorApp {
                         self.target_locale = Some(code.clone());
                         self.selected_entry = None;
                         self.drafts = None;
-                        self.notice = Some(format!(
-                            "Created new language “{code}” from the source structure."
-                        ));
                         self.error = None;
                         self.show_new_language = false;
                         self.new_language_input.clear();
