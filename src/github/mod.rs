@@ -10,11 +10,15 @@
 //! orchestration, [`state`] local bookkeeping.
 
 pub mod auth;
+pub mod client;
 pub mod config;
 pub mod discover;
 pub mod manifest;
+pub mod merge;
+pub mod plan;
 pub mod policy;
 pub mod state;
+pub mod sync;
 
 use std::fmt;
 

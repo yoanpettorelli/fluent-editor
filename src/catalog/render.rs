@@ -200,6 +200,30 @@ fn segment_lines(lines: &[String]) -> Vec<Segment> {
     segments
 }
 
+/// Lines of `text` that lie outside any entry segment (blank lines,
+/// comments, junk, headers), in order. Used by GitHub sync's
+/// three-way merge guard: when both sides changed these lines
+/// differently, merging entry contents onto one substrate could
+/// silently drop the other side's formatting.
+pub(crate) fn raw_lines_outside_entries(text: &str) -> Vec<String> {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let (lines, _) = segment_text(text, newline);
+    let segments = segment_lines(&lines);
+    let mut in_entry = vec![false; lines.len()];
+    for segment in &segments {
+        if let Segment::Entry { start, end, .. } = segment {
+            for flag in in_entry.iter_mut().take(*end).skip(*start) {
+                *flag = true;
+            }
+        }
+    }
+    lines
+        .into_iter()
+        .zip(in_entry)
+        .filter_map(|(line, inside)| if inside { None } else { Some(line) })
+        .collect()
+}
+
 fn render_surgical(file: &CatalogFile) -> Result<String, RenderError> {
     let newline = if file.original_text.contains("\r\n") {
         "\r\n"
