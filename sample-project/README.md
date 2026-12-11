@@ -8,6 +8,9 @@ A tiny demo Fluent project for trying Fluent Editor:
   `{ $userName }`) so you can see validation catch it
 - `locales/de/` — German translations; `browser/menu.ftl` is missing
   entirely so you can see missing-file handling
+- `.fluent-editor/project.meta` — remembers `en-US` as the source
+  locale, so the sample opens straight into the editor (delete it to
+  see the first-open source picker)
 
 Open it with:
 

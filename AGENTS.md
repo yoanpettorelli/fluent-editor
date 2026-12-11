@@ -41,11 +41,21 @@ Single crate, two targets:
     placeholder/select/plural rules, `MessageStatus`.
   - `src/project.rs` — layout detection (`locales/`, `l10n/`, `i18n/`,
     root-level locales, single-locale root), progress, `create_language`,
-    `apply_edit`, `sync_file`, **atomic conflict-checked saving**.
+    `apply_edit`, `sync_file`, **atomic conflict-checked saving**,
+    effective `TranslationStatus` (validation + approval), per-locale/
+    per-file stats, and the multilingual table model (`table_rows`,
+    `filter_table_rows`, `sort_table_rows`, `apply_table_edit`).
+  - `src/metadata.rs` — per-project `.fluent-editor/` storage, kept
+    strictly separate from catalogs: remembered source locale
+    (`project.meta`), approval fingerprints + untranslated-seed records
+    (`state.tsv`). Stable FNV-1a hashing (never `DefaultHasher` — its
+    output may change across Rust versions), lenient parsing.
 - **`src/main.rs` + `src/ui/` → binary (egui front-end)**
   - CLI parsing (`--project`, positional dir, `--help/--version`), then
     `eframe::run_native` with the wgpu renderer (no glow feature).
-  - `app.rs` state/layout/actions, `sidebar.rs`, `editor.rs`,
+  - `app.rs` state/layout/actions, `sidebar.rs`, `editor.rs` (detailed
+    editor, keeps approval controls), `table.rs` (multilingual table),
+    `dashboard.rs` (statistics), `layout.rs` (column allocation),
     `dialogs.rs`, `theme.rs`.
 
 Keep new catalog/project behavior in the library and cover it with tests
@@ -78,6 +88,16 @@ don't reimplement catalog logic in widgets.
    not `unwrap()`s. (Unit tests may unwrap.)
 6. **No network/secrets.** Nothing phones home; the screenshot feature
    is the only optional extra and is off by default.
+7. **Review state lives outside the catalogs.** Approvals and
+   untranslated-seed records go in `.fluent-editor/state.tsv` (via
+   `metadata.rs`), never into `.ftl` files. An approval is current
+   only while its stored target *and* source fingerprints match;
+   edits demote it to Needs Review automatically — don't delete the
+   record, the hash comparison is the invalidation. Seeds are honored
+   on load only while the target text still equals the source text,
+   so they self-expire after external edits. New languages must start
+   at 0% translated *and stay there across reopens* (seed regression
+   guard in `tests/project.rs`).
 
 ## Known quirks
 

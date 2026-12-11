@@ -21,15 +21,32 @@ in exactly the format they already have.
   containers, root-level locale directories, and single-locale folders.
 - **Sidebar** — source-locale picker, language list with translation
   progress bars and counts, and a file list flagging missing files,
-  unsaved changes and parse errors.
+  unsaved changes and parse errors. The source locale you pick is
+  **remembered per project** (you're asked once, on first opening an
+  unsaved project) and restored on every reopen.
 - **Side-by-side editing** — source catalog on the left (read-only),
   your translation on the right, per message value and per attribute.
+- **Dashboard** — global translation and approval statistics per
+  language and per catalog file, with summary cards and drill-in
+  actions.
+- **Multilingual table** — message keys as rows, languages as columns,
+  for the selected file: inline value editing, search and status
+  filtering, five sort orders, resizable columns (drag the header
+  edges), a source-column toggle and per-language visibility controls.
+- **Approvals & review** — messages distinguish *Missing*, *Translated*,
+  *Approved* and *Needs Review*. Approving records the exact
+  source+translation fingerprints in `.fluent-editor/state.tsv`
+  (separate from the `.ftl` catalogs, saved immediately); editing
+  either side afterwards automatically demotes the message to
+  *Needs Review* until it's approved again.
 - **Search & filters** — full-text search over ids, source text,
-  translations and comments, plus *Translated / Missing / Invalid*
-  status filters.
+  translations and comments, plus *Missing / Invalid / Translated /
+  Approved / Needs Review* status filters.
 - **New languages in one click** — creates the locale directory and a
-  catalog for every source file, preserving comments/structure and
-  marking strings as untranslated copies ready to translate.
+  catalog for every source file, preserving comments/structure. The
+  new language starts **completely untranslated (0%)** — copied source
+  text is tracked as untranslated seed data in the project metadata,
+  so it stays untranslated after saving and reopening.
 - **Validation** — Fluent syntax errors are reported live; placeholders
   (`{ $name }`, message/term references, functions) must match the
   source; select expressions need exactly one default variant,
@@ -64,7 +81,16 @@ your-project/
     en-US/app.ftl       <- source catalogs
     fr/app.ftl          <- translations (absent messages fall back to source)
     de/…
+  .fluent-editor/         <- per-project editor metadata (not Fluent):
+    project.meta            remembered source locale
+    state.tsv               approval records + untranslated seeds
 ```
+
+The `.fluent-editor/` directory is local bookkeeping only — no
+translation content lives there, and the catalogs remain pure Fluent.
+Committing it shares source-locale choice and approvals with your
+team; ignoring it (add `.fluent-editor/` to `.gitignore`) keeps them
+per-machine. Either way the editor recreates it when needed.
 
 CLI:
 
@@ -110,12 +136,19 @@ src/
                     verified by re-parsing before any write
     validate.rs     placeholder/select/plural validation, message status
   project.rs        discovery of locales, progress, language creation,
-                    atomic + conflict-checked saving
+                    atomic + conflict-checked saving, effective
+                    (approval-aware) message statuses, table model
+  metadata.rs       per-project `.fluent-editor/` storage: remembered
+                    source locale, approval fingerprints, untranslated
+                    seeds (stable hashing, lenient parsing)
   ui/               egui front-end (binary only)
     app.rs          state, layout, actions
     sidebar.rs      locales / files / progress
-    editor.rs       side-by-side message editor
-    dialogs.rs      new-language & confirmation modals
+    editor.rs       side-by-side message editor (+ approvals)
+    table.rs        editable multilingual table view
+    dashboard.rs    per-language / per-file statistics dashboard
+    layout.rs       column-width allocation shared by table/dashboard
+    dialogs.rs      new-language, source-picker & confirmation modals
   main.rs           CLI + eframe startup (wgpu renderer)
 ```
 
@@ -123,17 +156,21 @@ Status definitions:
 
 | Status | Meaning |
 | --- | --- |
-| **Translated** | Present, non-empty, no validation errors (warnings allowed). |
-| **Missing** | Absent, cleared, or still an untranslated copy of the source in this session. |
+| **Missing** | Absent, cleared, or still an untranslated copy of the source (including a freshly created language's scaffolded copies, tracked persistently). |
 | **Invalid** | Present, but has validation errors (e.g. dropped placeholder). |
+| **Translated** | Present, non-empty, no validation errors (warnings allowed), not yet approved. |
+| **Approved** | Translated, and the stored approval fingerprints still match the current source and translation text exactly. |
+| **Needs Review** | Was approved, but the translation or its source changed since — the approval no longer covers this text. |
 
 Terms (`-brand-name`) are editable but excluded from progress counts —
 they are usually identical across locales by design.
 
 ### Limitations (current)
 
-- One source tree per project; the source locale defaults to `en-US`
-  (changeable in the sidebar).
+- One source tree per project; on first opening a project without a
+  remembered choice you pick the source locale (heuristic suggestion
+  preselected), and it's remembered in `.fluent-editor/project.meta`
+  afterwards (changeable anytime in the sidebar).
 - No Git/GitHub sync and no translation APIs — by design for now; the
   catalog/project layers are UI-independent so those can be added later
   without touching the editor.
