@@ -6,6 +6,7 @@
 //! The binary in `src/main.rs` is a thin egui/eframe shell on top of it.
 
 pub mod catalog;
+pub mod metadata;
 pub mod project;
 
 /// Crate version, for `--version` and diagnostics.

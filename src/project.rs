@@ -166,6 +166,10 @@ pub struct Project {
     root: PathBuf,
     locales_root: PathBuf,
     source_locale: String,
+    /// Whether `source_locale` came from the remembered per-project
+    /// preference (`.fluent-editor/project.meta`) rather than the
+    /// heuristic guess used on a project's first-ever open.
+    source_locale_saved: bool,
     locales: BTreeMap<String, LocaleCatalog>,
 }
 
@@ -404,12 +408,23 @@ impl Project {
             return Err(ProjectError::NoCatalogs(root));
         }
 
-        let source_locale =
-            pick_source_locale(&locales).ok_or_else(|| ProjectError::NoCatalogs(root.clone()))?;
+        // A remembered preference wins over the heuristic; a stale one
+        // (its locale no longer exists) falls back to the guess and is
+        // reported as not saved, so the user is asked again.
+        let (source_locale, source_locale_saved) =
+            match crate::metadata::load_saved_source_locale(&root) {
+                Some(code) if locales.contains_key(&code) => (code, true),
+                _ => (
+                    pick_source_locale(&locales)
+                        .ok_or_else(|| ProjectError::NoCatalogs(root.clone()))?,
+                    false,
+                ),
+            };
         Ok(Self {
             root,
             locales_root,
             source_locale,
+            source_locale_saved,
             locales,
         })
     }
@@ -424,6 +439,15 @@ impl Project {
 
     pub fn source_locale(&self) -> &str {
         &self.source_locale
+    }
+
+    /// Whether the source locale was remembered for this project (loaded
+    /// from `.fluent-editor/project.meta` or chosen earlier in this
+    /// session). When `false`, this project has never been opened with a
+    /// confirmed choice — the UI asks the user to pick on first opening,
+    /// with [`Self::source_locale`] as the heuristic suggestion.
+    pub fn has_saved_source_locale(&self) -> bool {
+        self.source_locale_saved
     }
 
     pub fn locale_codes(&self) -> Vec<String> {
@@ -445,13 +469,20 @@ impl Project {
         &self.locales
     }
 
-    /// Choose a different source locale (all validation/progress derives
-    /// from the source, so this takes effect everywhere immediately).
+    /// Choose the source locale and remember it for this project, so the
+    /// next open restores the same choice (see
+    /// [`Self::has_saved_source_locale`]). All validation/progress derives
+    /// from the source, so this takes effect everywhere immediately.
+    ///
+    /// The preference is persisted first; if writing it fails the current
+    /// source locale is left untouched and the error is returned.
     pub fn set_source_locale(&mut self, code: &str) -> Result<(), ProjectError> {
         if !self.locales.contains_key(code) {
             return Err(ProjectError::UnknownLocale(code.to_string()));
         }
+        crate::metadata::save_source_locale(&self.root, code)?;
         self.source_locale = code.to_string();
+        self.source_locale_saved = true;
         Ok(())
     }
 

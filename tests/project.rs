@@ -309,6 +309,52 @@ fn progress_counts_invalid_translations() {
 }
 
 #[test]
+fn source_locale_is_remembered_across_reopen() {
+    let tmp = TempDir::new("source-remembered");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+    tmp.write("locales/de/app.ftl", "hello = Hallo\n");
+    // No English locale: the heuristic suggestion is the first code (de).
+    let mut project = Project::open(&tmp.0).unwrap();
+    assert_eq!(project.source_locale(), "de");
+    assert!(!project.has_saved_source_locale());
+
+    project.set_source_locale("fr").unwrap();
+    assert!(project.has_saved_source_locale());
+    // Persisted separately from the catalogs, at the project root.
+    assert_eq!(
+        tmp.read(".fluent-editor/project.meta"),
+        "source_locale\tfr\n"
+    );
+
+    // Reopening restores the remembered choice instead of the heuristic.
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(reopened.source_locale(), "fr");
+    assert!(reopened.has_saved_source_locale());
+}
+
+#[test]
+fn stale_or_malformed_saved_source_locale_falls_back_to_heuristic() {
+    let tmp = TempDir::new("source-stale");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+
+    // Remembered locale no longer exists in the project.
+    tmp.write(".fluent-editor/project.meta", "source_locale\txx\n");
+    let project = Project::open(&tmp.0).unwrap();
+    assert_eq!(project.source_locale(), "en-US");
+    assert!(!project.has_saved_source_locale());
+
+    // Garbage preference file must never make the project unopenable.
+    tmp.write(
+        ".fluent-editor/project.meta",
+        "this is not a preference\n\x00junk",
+    );
+    let project = Project::open(&tmp.0).unwrap();
+    assert_eq!(project.source_locale(), "en-US");
+    assert!(!project.has_saved_source_locale());
+}
+
+#[test]
 fn switching_source_locale_reworks_progress() {
     let tmp = TempDir::new("source-switch");
     tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
