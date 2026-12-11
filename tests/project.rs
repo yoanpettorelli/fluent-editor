@@ -1134,6 +1134,155 @@ fn malformed_approvals_json_is_ignored_not_fatal() {
 }
 
 #[test]
+fn keep_source_and_approve_makes_identical_text_done() {
+    let tmp = TempDir::new("keep-source");
+    tmp.write(
+        "locales/en-US/app.ftl",
+        "hello = Hello\nok = OK\n-brand-name = Aurora\n",
+    );
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+    let ok = EntryKey::message("ok");
+
+    // Missing entry entirely: keep-source creates it identical + approved.
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "ok"),
+        TranslationStatus::Missing
+    );
+    project.keep_source_and_approve("fr", rel, &ok).unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "ok"),
+        TranslationStatus::Approved
+    );
+    assert!(project.is_identical_to_source("fr", rel, &ok));
+    let file = project.file_for("fr", rel).unwrap();
+    let entry = file.get_entry(&ok).unwrap();
+    assert_eq!(
+        fluent_editor::catalog::pattern_to_text(fluent_editor::catalog::entry_parts(entry)[0].1),
+        "OK"
+    );
+
+    // Terms can be kept-and-approved too (identical by design).
+    let term = EntryKey::term("brand-name");
+    project.keep_source_and_approve("fr", rel, &term).unwrap();
+    assert!(project.approval_record("fr", rel, &term).is_some());
+
+    // Persisted: reopening still shows Approved via the JSON record.
+    let report = project.save_all();
+    assert!(report.is_clean(), "{:?}", report.problems);
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "ok"),
+        TranslationStatus::Approved
+    );
+
+    // Editing the kept text afterwards demotes to Needs Review.
+    let mut reopened = reopened;
+    reopened
+        .apply_edit("fr", rel, &ok, &value_part("D'accord"))
+        .unwrap();
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "ok"),
+        TranslationStatus::NeedsReview
+    );
+}
+
+#[test]
+fn keep_source_overwrites_translation_and_clears_extra_parts() {
+    let tmp = TempDir::new("keep-source-overwrite");
+    tmp.write("locales/en-US/app.ftl", "msg = Main\n    .title = Title\n");
+    tmp.write(
+        "locales/fr/app.ftl",
+        "msg = Principal\n    .title = Titre\n    .extra = Extra\n",
+    );
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+    let msg = EntryKey::message("msg");
+
+    project.keep_source_and_approve("fr", rel, &msg).unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "msg"),
+        TranslationStatus::Approved
+    );
+    let file = project.file_for("fr", rel).unwrap();
+    let entry = file.get_entry(&msg).unwrap();
+    let texts: Vec<String> = fluent_editor::catalog::entry_parts(entry)
+        .iter()
+        .map(|(part, p)| {
+            format!(
+                "{}={}",
+                part.label(),
+                fluent_editor::catalog::pattern_to_text(p)
+            )
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["value=Main".to_string(), ".title=Title".to_string()],
+        "extra target-only part cleared: {texts:?}"
+    );
+}
+
+#[test]
+fn keep_source_and_approve_works_on_seeded_new_language() {
+    let tmp = TempDir::new("keep-source-seeded");
+    tmp.write("locales/en-US/app.ftl", "ok = OK\nhello = Hello\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    project.create_language("es").unwrap();
+    let rel = Path::new("app.ftl");
+
+    // Seeded copies are Missing via copied-tracking; keep-source must
+    // still succeed (it re-applies the source text, clearing the seed).
+    project
+        .keep_source_and_approve("es", rel, &EntryKey::message("ok"))
+        .unwrap();
+    assert_eq!(
+        status_of(&project, "es", "app.ftl", "ok"),
+        TranslationStatus::Approved
+    );
+    assert_eq!(
+        status_of(&project, "es", "app.ftl", "hello"),
+        TranslationStatus::Missing
+    );
+
+    project.save_all();
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&reopened, "es", "app.ftl", "ok"),
+        TranslationStatus::Approved
+    );
+    assert_eq!(
+        status_of(&reopened, "es", "app.ftl", "hello"),
+        TranslationStatus::Missing
+    );
+}
+
+#[test]
+fn keep_source_and_approve_rejections() {
+    let tmp = TempDir::new("keep-source-reject");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+    assert!(
+        project
+            .keep_source_and_approve("en-US", rel, &EntryKey::message("hello"))
+            .is_err()
+    );
+    assert!(
+        project
+            .keep_source_and_approve("fr", rel, &EntryKey::message("nope"))
+            .is_err()
+    );
+    assert!(
+        project
+            .keep_source_and_approve("xx", rel, &EntryKey::message("hello"))
+            .is_err()
+    );
+}
+
+#[test]
 fn switching_source_locale_reworks_progress() {
     let tmp = TempDir::new("source-switch");
     tmp.write("locales/en-US/app.ftl", "hello = Hello\n");

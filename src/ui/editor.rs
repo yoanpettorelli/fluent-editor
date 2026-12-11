@@ -26,6 +26,7 @@ struct EditorSnapshot {
     copied_parts: Vec<PatternPart>,
     validation: fluent_editor::catalog::EntryValidation,
     translation_status: fluent_editor::project::TranslationStatus,
+    identical_to_source: bool,
     is_source_locale: bool,
     source_locale: String,
     target_locale: String,
@@ -54,6 +55,7 @@ fn snapshot(app: &FluentEditorApp, key: &EntryKey) -> Option<EditorSnapshot> {
         Some(source_entry) => project.translation_status(&target_locale, rel, source_entry, key),
         None => fluent_editor::project::TranslationStatus::from(validation.status),
     };
+    let identical_to_source = project.is_identical_to_source(&target_locale, rel, key);
     Some(EditorSnapshot {
         key: key.clone(),
         source,
@@ -61,6 +63,7 @@ fn snapshot(app: &FluentEditorApp, key: &EntryKey) -> Option<EditorSnapshot> {
         copied_parts,
         validation,
         translation_status,
+        identical_to_source,
         is_source_locale: project.is_source_locale(&target_locale),
         source_locale: project.source_locale().to_string(),
         target_locale,
@@ -179,10 +182,10 @@ impl FluentEditorApp {
         self.approval_controls(ui, snap);
     }
 
-    /// Approval actions for the selected message. Approvals live in
-    /// `.fluent-editor/state.tsv` (never in the catalog) and are saved
-    /// immediately; editing either side afterwards demotes the message
-    /// to Needs Review automatically.
+    /// Approval actions for the selected message. Approvals live in the
+    /// per-catalog `*.approvals.json` files (never in the catalog) and
+    /// are saved immediately; editing either side afterwards demotes
+    /// the message to Needs Review automatically.
     fn approval_controls(&mut self, ui: &mut Ui, snap: &EditorSnapshot) {
         use fluent_editor::project::TranslationStatus;
         if snap.is_source_locale {
@@ -257,6 +260,32 @@ impl FluentEditorApp {
                     .weak()
                     .size(12.0),
                 );
+            }
+            TranslationStatus::Missing if snap.identical_to_source => {
+                ui.label(
+                    RichText::new(
+                        "Identical to the source — counts as untranslated \
+                         until you approve keeping it.",
+                    )
+                    .weak()
+                    .size(12.0),
+                );
+                if ui
+                    .add(egui::Button::new("Keep source text & approve").fill(ACCENT))
+                    .clicked()
+                    && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
+                {
+                    match project.keep_source_and_approve(&snap.target_locale, rel, &snap.key) {
+                        Ok(()) => {
+                            self.drafts = None;
+                            self.notice = Some(format!(
+                                "Kept the source text and approved {} “{}”.",
+                                snap.target_locale, snap.key
+                            ));
+                        }
+                        Err(err) => self.error = Some(err.to_string()),
+                    }
+                }
             }
             TranslationStatus::Missing | TranslationStatus::Invalid => {
                 ui.label(

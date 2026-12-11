@@ -286,6 +286,9 @@ pub struct TableCell {
     pub text: String,
     pub status: TranslationStatus,
     pub present: bool,
+    /// Target text is present and exactly identical to the source —
+    /// the cell qualifies for "Keep source text & approve".
+    pub identical: bool,
 }
 
 /// One row of the multilingual table: a message key, its source text,
@@ -981,6 +984,62 @@ impl Project {
         Ok(())
     }
 
+    /// Keep the source text of one message as its translation and
+    /// approve it in one step — for strings that are intentionally
+    /// identical across locales (brand names, format strings, "OK").
+    ///
+    /// The target entry is made exactly equal to the source entry
+    /// (all source parts copied in, target-only extra parts cleared;
+    /// the target file/entry is created from the source structure when
+    /// absent), then approved: the JSON approval record makes the
+    /// identical text count as done instead of untranslated, and any
+    /// later edit on either side demotes it to Needs Review again.
+    pub fn keep_source_and_approve(
+        &mut self,
+        target_locale: &str,
+        rel: &Path,
+        key: &EntryKey,
+    ) -> Result<(), ProjectError> {
+        if self.is_source_locale(target_locale) {
+            return Err(ProjectError::CannotApprove(
+                "the source locale does not need approval".to_string(),
+            ));
+        }
+        let (source_texts, source_parts): (Vec<(PatternPart, String)>, Vec<PatternPart>) = {
+            let Some(source_entry) = self.source_file(rel).and_then(|f| f.get_entry(key)) else {
+                return Err(ProjectError::CannotApprove(format!(
+                    "message {key} does not exist in the source catalog {}",
+                    rel.display()
+                )));
+            };
+            let parts = entry_parts(source_entry);
+            (
+                parts
+                    .iter()
+                    .map(|(part, pattern)| (part.clone(), pattern_to_text(pattern)))
+                    .collect(),
+                parts.iter().map(|(part, _)| part.clone()).collect(),
+            )
+        };
+        // Clear any target-only parts so the result is truly identical.
+        let extra_parts: Vec<PatternPart> = self
+            .file_for(target_locale, rel)
+            .and_then(|f| f.get_entry(key))
+            .map(|entry| {
+                entry_parts(entry)
+                    .into_iter()
+                    .map(|(part, _)| part)
+                    .filter(|part| !source_parts.contains(part))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut part_texts = source_texts;
+        part_texts.extend(extra_parts.into_iter().map(|part| (part, String::new())));
+        self.apply_edit(target_locale, rel, key, &part_texts)
+            .map_err(ProjectError::CannotApprove)?;
+        self.approve(target_locale, rel, key)
+    }
+
     /// Remove any approval for one message (the message drops back to
     /// Translated — or to Missing when its text is identical to the
     /// source). Saved immediately, like [`Self::approve`]; revoking a
@@ -1286,6 +1345,10 @@ impl Project {
                         text: target_entry.map_or_else(String::new, entry_cell_text),
                         status,
                         present: target_entry.is_some(),
+                        identical: crate::metadata::entries_identical(
+                            source_entry.as_ref(),
+                            target_entry,
+                        ),
                         locale: locale.clone(),
                     },
                 );

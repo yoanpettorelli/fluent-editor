@@ -68,6 +68,7 @@ enum CellAction {
     StartEdit(TableEditRequest),
     Approve(String, EntryKey),
     Revoke(String, EntryKey),
+    KeepAndApprove(String, EntryKey),
     OpenDetail(String),
 }
 
@@ -388,6 +389,7 @@ impl FluentEditorApp {
             }
             CellAction::Approve(locale, key) => self.approve_from_table(&locale, &key),
             CellAction::Revoke(locale, key) => self.revoke_from_table(&locale, &key),
+            CellAction::KeepAndApprove(locale, key) => self.keep_source_from_table(&locale, &key),
             CellAction::OpenDetail(key_display) => {
                 self.selected_entry = Some(key_display);
                 self.drafts = None;
@@ -486,6 +488,14 @@ impl FluentEditorApp {
                 TranslationStatus::Approved => {
                     if ui.add(egui::Button::new("Revoke").small()).clicked() {
                         action = CellAction::Revoke(locale.to_string(), row.key.clone());
+                    }
+                }
+                TranslationStatus::Missing if cell.identical => {
+                    if ui
+                        .add(egui::Button::new("Keep source text & approve").small())
+                        .clicked()
+                    {
+                        action = CellAction::KeepAndApprove(locale.to_string(), row.key.clone());
                     }
                 }
                 TranslationStatus::Missing | TranslationStatus::Invalid => {}
@@ -588,6 +598,27 @@ impl FluentEditorApp {
         match result {
             Some(Ok(())) => {
                 self.notice = Some(format!("Approved {locale} translation for {key}."));
+            }
+            Some(Err(err)) => self.error = Some(err.to_string()),
+            None => {}
+        }
+    }
+
+    fn keep_source_from_table(&mut self, locale: &str, key: &EntryKey) {
+        let Some(rel) = self.selected_file.clone() else {
+            return;
+        };
+        let result = self
+            .project
+            .as_mut()
+            .map(|p| p.keep_source_and_approve(locale, &rel, key));
+        match result {
+            Some(Ok(())) => {
+                self.editing_table_cell = None;
+                self.drafts = None;
+                self.notice = Some(format!(
+                    "Kept the source text and approved {locale} “{key}”."
+                ));
             }
             Some(Err(err)) => self.error = Some(err.to_string()),
             None => {}
