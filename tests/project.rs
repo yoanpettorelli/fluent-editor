@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fluent_editor::catalog::{EntryKey, PatternPart};
-use fluent_editor::project::{Project, TranslationStatus};
+use fluent_editor::project::{
+    Project, TableSort, TranslationStatus, filter_table_rows, sort_table_rows,
+};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -668,6 +670,179 @@ fn synced_copies_stay_missing_after_reopen_and_stale_seeds_expire() {
         status_of(&reopened, "fr", "app.ftl", "second"),
         TranslationStatus::Translated
     );
+}
+
+#[test]
+fn table_rows_cover_all_locales_with_statuses() {
+    let tmp = TempDir::new("table-rows");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\nbye = Bye\n");
+    tmp.write(
+        "locales/fr/app.ftl",
+        "hello = Bonjour\nextra-only = Extra\n",
+    );
+    tmp.write("locales/de/menu.ftl", "file = Datei\n");
+    tmp.write("locales/en-US/menu.ftl", "file = File\n");
+    let project = Project::open(&tmp.0).unwrap();
+    let locales = vec!["fr".to_string(), "de".to_string()];
+    let rows = project.table_rows(Path::new("app.ftl"), &locales);
+    let keys: Vec<String> = rows.iter().map(|r| r.key.to_string()).collect();
+    assert_eq!(keys, vec!["hello", "bye", "extra-only"]);
+
+    let hello = &rows[0];
+    assert_eq!(hello.source_text, "Hello");
+    assert!(hello.source_has_value);
+    assert_eq!(hello.cells["fr"].text, "Bonjour");
+    assert_eq!(hello.cells["fr"].status, TranslationStatus::Translated);
+    assert_eq!(hello.cells["de"].status, TranslationStatus::Missing);
+    assert!(!hello.cells["de"].present);
+    assert_eq!(hello.worst_status, TranslationStatus::Missing);
+
+    let bye = &rows[1];
+    assert_eq!(bye.cells["fr"].status, TranslationStatus::Missing);
+
+    let extra = &rows[2];
+    assert_eq!(extra.source_text, "");
+    assert!(!extra.source_has_value);
+    assert_eq!(extra.cells["fr"].status, TranslationStatus::Translated);
+}
+
+#[test]
+fn table_edit_creates_file_and_preserves_attributes() {
+    let tmp = TempDir::new("table-edit");
+    tmp.write(
+        "locales/en-US/app.ftl",
+        "msg = Main\n    .title = Title\n    .label = Label\npure =\n    .title = Only Title\nhello = Hello\n",
+    );
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+
+    // Attribute-only source entries cannot be edited as a value cell.
+    assert!(
+        project
+            .apply_table_edit("fr", rel, &EntryKey::message("pure"), "Texte")
+            .is_err()
+    );
+    // The source locale itself is read-only in the table.
+    assert!(
+        project
+            .apply_table_edit("en-US", rel, &EntryKey::message("hello"), "Hi")
+            .is_err()
+    );
+
+    // Editing a value cell in a locale without the file creates it.
+    project
+        .apply_table_edit("fr", rel, &EntryKey::message("hello"), "Salut")
+        .unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Translated
+    );
+
+    // Translate msg fully via the detailed path, then edit just its
+    // value through the table — attributes must be preserved.
+    project
+        .apply_edit(
+            "fr",
+            rel,
+            &EntryKey::message("msg"),
+            &[
+                (PatternPart::Value, "Texte".to_string()),
+                (
+                    PatternPart::Attribute("title".to_string()),
+                    "Titre".to_string(),
+                ),
+                (
+                    PatternPart::Attribute("label".to_string()),
+                    "Étiquette".to_string(),
+                ),
+            ],
+        )
+        .unwrap();
+    project
+        .apply_table_edit("fr", rel, &EntryKey::message("msg"), "Autre texte")
+        .unwrap();
+    let file = project.file_for("fr", rel).unwrap();
+    let entry = file.get_entry(&EntryKey::message("msg")).unwrap();
+    let texts: Vec<String> = fluent_editor::catalog::entry_parts(entry)
+        .iter()
+        .map(|(part, p)| {
+            format!(
+                "{}={}",
+                part.label(),
+                fluent_editor::catalog::pattern_to_text(p)
+            )
+        })
+        .collect();
+    assert!(
+        texts.contains(&"value=Autre texte".to_string()),
+        "{texts:?}"
+    );
+    assert!(texts.contains(&".title=Titre".to_string()), "{texts:?}");
+    assert!(texts.contains(&".label=Étiquette".to_string()), "{texts:?}");
+
+    // Clearing a cell clears the translation (entry removed: no attrs).
+    project
+        .apply_table_edit("fr", rel, &EntryKey::message("hello"), "")
+        .unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Missing
+    );
+}
+
+#[test]
+fn table_filtering_and_sorting() {
+    let tmp = TempDir::new("table-filter");
+    tmp.write(
+        "locales/en-US/app.ftl",
+        "welcome = Welcome, { $name }!\nbye = Bye\nhello = Hello\n",
+    );
+    // welcome is invalid in fr (dropped placeholder).
+    tmp.write(
+        "locales/fr/app.ftl",
+        "welcome = Bienvenue !\nhello = Bonjour\n",
+    );
+    let mut project = Project::open(&tmp.0).unwrap();
+    project
+        .approve("fr", Path::new("app.ftl"), &EntryKey::message("hello"))
+        .unwrap();
+    let locales = vec!["fr".to_string()];
+    let rows = project.table_rows(Path::new("app.ftl"), &locales);
+    assert_eq!(rows.len(), 3);
+
+    // Query matches cell text, key, and source text case-insensitively.
+    let by_cell = filter_table_rows(&rows, "bonjour", None, &locales);
+    assert_eq!(by_cell.len(), 1);
+    assert_eq!(by_cell[0].key.id, "hello");
+    let by_key = filter_table_rows(&rows, "BYE", None, &locales);
+    assert_eq!(by_key.len(), 1);
+    assert_eq!(by_key[0].key.id, "bye");
+
+    // Status filter matches any considered cell.
+    let approved = filter_table_rows(&rows, "", Some(TranslationStatus::Approved), &locales);
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0].key.id, "hello");
+    let invalid = filter_table_rows(&rows, "", Some(TranslationStatus::Invalid), &locales);
+    assert_eq!(invalid.len(), 1);
+    assert_eq!(invalid[0].key.id, "welcome");
+    let missing = filter_table_rows(&rows, "", Some(TranslationStatus::Missing), &locales);
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].key.id, "bye");
+
+    // Sorting: keys and worst-status-first (invalid welcome wins).
+    let mut sorted = rows.clone();
+    sort_table_rows(&mut sorted, TableSort::KeyDesc);
+    let key_ids: Vec<&str> = sorted.iter().map(|r| r.key.id.as_str()).collect();
+    assert_eq!(key_ids, vec!["welcome", "hello", "bye"]);
+
+    sort_table_rows(&mut sorted, TableSort::StatusWorstFirst);
+    let status_ids: Vec<&str> = sorted.iter().map(|r| r.key.id.as_str()).collect();
+    assert_eq!(status_ids, vec!["welcome", "bye", "hello"]);
+
+    sort_table_rows(&mut sorted, TableSort::SourceAsc);
+    let source_ids: Vec<&str> = sorted.iter().map(|r| r.key.id.as_str()).collect();
+    assert_eq!(source_ids, vec!["bye", "hello", "welcome"]);
 }
 
 #[test]

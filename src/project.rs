@@ -266,6 +266,58 @@ pub struct FileStats {
     pub progress: Progress,
 }
 
+/// One cell of the multilingual table: a message's text in one locale,
+/// with its effective status. `text` is the value part's canonical text
+/// (for attribute-only entries, all parts joined — those cells are
+/// display-only in the table and edited in the detailed editor).
+#[derive(Clone, Debug)]
+pub struct TableCell {
+    pub locale: String,
+    pub text: String,
+    pub status: TranslationStatus,
+    pub present: bool,
+}
+
+/// One row of the multilingual table: a message key, its source text,
+/// and one cell per requested locale.
+#[derive(Clone, Debug)]
+pub struct TableRow {
+    pub relative_path: PathBuf,
+    pub key: EntryKey,
+    pub source_text: String,
+    /// Whether the source entry has a value part (table-editable). Terms
+    /// always do; attribute-only messages do not.
+    pub source_has_value: bool,
+    pub cells: BTreeMap<String, TableCell>,
+    /// Worst [`TranslationStatus::severity_rank`] among the cells that
+    /// were requested when this row was built.
+    pub worst_status: TranslationStatus,
+}
+
+/// Sort orders for the multilingual table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TableSort {
+    KeyAsc,
+    KeyDesc,
+    SourceAsc,
+    SourceDesc,
+    /// Worst cell status first (Invalid, Needs Review, Missing, …),
+    /// ties broken by key.
+    StatusWorstFirst,
+}
+
+impl TableSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            TableSort::KeyAsc => "Key A–Z",
+            TableSort::KeyDesc => "Key Z–A",
+            TableSort::SourceAsc => "Source A–Z",
+            TableSort::SourceDesc => "Source Z–A",
+            TableSort::StatusWorstFirst => "Status (worst first)",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SaveProblem {
     pub path: PathBuf,
@@ -1051,6 +1103,129 @@ impl Project {
         Ok(added)
     }
 
+    /// Message keys of one catalog file across all locales: source
+    /// order first, then keys that only exist in some target locale
+    /// (in locale order, then file order).
+    pub fn table_keys(&self, rel: &Path) -> Vec<EntryKey> {
+        let mut keys: Vec<EntryKey> = Vec::new();
+        if let Some(source_file) = self.source_file(rel) {
+            keys.extend(source_file.entry_keys());
+        }
+        for locale in self.locales.values() {
+            if let Some(file) = locale.files.get(rel) {
+                for key in file.entry_keys() {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    /// Build multilingual-table rows for one catalog file and the given
+    /// locales (columns). Locales that don't exist yield Missing cells;
+    /// the source locale may be included like any other.
+    pub fn table_rows(&self, rel: &Path, locales: &[String]) -> Vec<TableRow> {
+        let mut rows = Vec::new();
+        for key in self.table_keys(rel) {
+            let source_entry = self
+                .source_file(rel)
+                .and_then(|f| f.get_entry(&key))
+                .cloned();
+            let mut cells: BTreeMap<String, TableCell> = BTreeMap::new();
+            for locale in locales {
+                let target_entry = self.file_for(locale, rel).and_then(|f| f.get_entry(&key));
+                let status = match &source_entry {
+                    Some(source) => self.translation_status(locale, rel, source, &key),
+                    None => {
+                        // Target-only entry: no source to validate
+                        // against, so present valid text is Translated.
+                        let copied = self
+                            .file_for(locale, rel)
+                            .map_or_else(Vec::new, |f| f.copied_parts(&key));
+                        let validation = validate_entry(
+                            None,
+                            target_entry,
+                            &copied,
+                            locale,
+                            self.is_source_locale(locale),
+                        );
+                        TranslationStatus::from(validation.status)
+                    }
+                };
+                cells.insert(
+                    locale.clone(),
+                    TableCell {
+                        text: target_entry.map_or_else(String::new, entry_cell_text),
+                        status,
+                        present: target_entry.is_some(),
+                        locale: locale.clone(),
+                    },
+                );
+            }
+            let worst_status = cells
+                .values()
+                .min_by_key(|c| c.status.severity_rank())
+                .map(|c| c.status)
+                .unwrap_or(TranslationStatus::Translated);
+            rows.push(TableRow {
+                relative_path: rel.to_path_buf(),
+                source_text: source_entry
+                    .as_ref()
+                    .map_or_else(String::new, entry_cell_text),
+                source_has_value: source_entry.as_ref().is_some_and(|entry| {
+                    entry_parts(entry)
+                        .iter()
+                        .any(|(part, _)| matches!(part, PatternPart::Value))
+                }),
+                key,
+                cells,
+                worst_status,
+            });
+        }
+        rows
+    }
+
+    /// Apply one table-cell edit: replaces only the entry's value part
+    /// in `locale` (creating the target file/entry from the source
+    /// structure as needed; attributes are preserved). Empty text
+    /// clears the translation. The source locale is read-only here, and
+    /// attribute-only source entries have no value to edit — both are
+    /// rejected with a message; use the detailed editor for those.
+    pub fn apply_table_edit(
+        &mut self,
+        locale: &str,
+        rel: &Path,
+        key: &EntryKey,
+        text: &str,
+    ) -> Result<(), String> {
+        if self.is_source_locale(locale) {
+            return Err(
+                "The source locale is read-only in the table; edit source text in the \
+                 detailed editor."
+                    .to_string(),
+            );
+        }
+        let Some(source_entry) = self.source_file(rel).and_then(|f| f.get_entry(key)) else {
+            return Err(format!(
+                "Message {key} does not exist in the source catalog {} and cannot be \
+                 edited in the table.",
+                rel.display()
+            ));
+        };
+        let has_value = entry_parts(source_entry)
+            .iter()
+            .any(|(part, _)| matches!(part, PatternPart::Value));
+        if !has_value {
+            return Err(format!(
+                "Message {key} has no value part in the source (attributes only); \
+                 edit it in the detailed editor."
+            ));
+        }
+        self.apply_edit(locale, rel, key, &[(PatternPart::Value, text.to_string())])
+    }
+
     /// Create a brand-new locale from the source catalog structure:
     /// directories and files are created on disk immediately (source text
     /// copied in, messages marked untranslated), so the new locale is a
@@ -1206,6 +1381,89 @@ impl Project {
             }
         }
         report
+    }
+}
+
+/// Display/edit text of one entry for a table cell: the value part when
+/// present, otherwise all parts joined as `label text` lines.
+fn entry_cell_text(entry: &crate::catalog::AstEntry) -> String {
+    let parts = entry_parts(entry);
+    if let Some((_, pattern)) = parts
+        .iter()
+        .find(|(part, _)| matches!(part, PatternPart::Value))
+    {
+        return pattern_to_text(pattern);
+    }
+    parts
+        .iter()
+        .map(|(part, pattern)| format!("{} {}", part.label(), pattern_to_text(pattern)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Filter table rows by a case-insensitive query (matched against the
+/// key, the source text, and the considered locales' cell texts) and,
+/// optionally, an exact status that at least one considered cell must
+/// have. `locales` scopes both tests; empty means all cells in the row.
+pub fn filter_table_rows(
+    rows: &[TableRow],
+    query: &str,
+    status: Option<TranslationStatus>,
+    locales: &[String],
+) -> Vec<TableRow> {
+    let needle = query.trim().to_lowercase();
+    rows.iter()
+        .filter(|row| {
+            let considered: Vec<&TableCell> = if locales.is_empty() {
+                row.cells.values().collect()
+            } else {
+                locales.iter().filter_map(|l| row.cells.get(l)).collect()
+            };
+            if let Some(wanted) = status
+                && !considered.iter().any(|c| c.status == wanted)
+            {
+                return false;
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            if row.key.to_string().to_lowercase().contains(&needle)
+                || row.source_text.to_lowercase().contains(&needle)
+            {
+                return true;
+            }
+            considered
+                .iter()
+                .any(|c| c.text.to_lowercase().contains(&needle))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Sort table rows in place (see [`TableSort`]); key breaks all ties so
+/// the order is stable and predictable.
+pub fn sort_table_rows(rows: &mut [TableRow], sort: TableSort) {
+    match sort {
+        TableSort::KeyAsc => rows.sort_by(|a, b| a.key.cmp(&b.key)),
+        TableSort::KeyDesc => rows.sort_by(|a, b| b.key.cmp(&a.key)),
+        TableSort::SourceAsc => rows.sort_by(|a, b| {
+            a.source_text
+                .to_lowercase()
+                .cmp(&b.source_text.to_lowercase())
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+        TableSort::SourceDesc => rows.sort_by(|a, b| {
+            b.source_text
+                .to_lowercase()
+                .cmp(&a.source_text.to_lowercase())
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+        TableSort::StatusWorstFirst => rows.sort_by(|a, b| {
+            a.worst_status
+                .severity_rank()
+                .cmp(&b.worst_status.severity_rank())
+                .then_with(|| a.key.cmp(&b.key))
+        }),
     }
 }
 
