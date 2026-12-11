@@ -53,6 +53,17 @@ pub fn status_badge(ui: &mut Ui, status: MessageStatus) {
     );
 }
 
+/// Effective-status badge (Missing / Invalid / Translated / Approved /
+/// Needs Review), always text + color so meaning never depends on color
+/// alone.
+pub fn translation_status_badge(ui: &mut Ui, status: TranslationStatus) {
+    ui.label(
+        RichText::new(status.label())
+            .strong()
+            .color(translation_status_color(status)),
+    );
+}
+
 /// Colored word label used for all the small badges (Source, Term, …).
 pub fn word_badge(ui: &mut Ui, text: &str, color: Color32) {
     ui.label(RichText::new(text).strong().color(color));

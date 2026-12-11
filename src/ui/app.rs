@@ -53,6 +53,7 @@ impl StatusFilter {
 pub enum View {
     #[default]
     Detail,
+    Table,
     Dashboard,
 }
 
@@ -60,6 +61,7 @@ impl View {
     pub fn label(self) -> &'static str {
         match self {
             View::Detail => "Message editor",
+            View::Table => "Table",
             View::Dashboard => "Dashboard",
         }
     }
@@ -115,6 +117,20 @@ pub struct FluentEditorApp {
     pub view: View,
     /// Language whose per-file stats the dashboard shows.
     pub dashboard_locale: Option<String>,
+    // Multilingual table view state.
+    pub table_search: String,
+    pub table_status_filter: Option<fluent_editor::project::TranslationStatus>,
+    pub table_sort: fluent_editor::project::TableSort,
+    /// Target locales hidden from the table (all shown by default).
+    pub table_hidden_locales: HashSet<String>,
+    pub table_show_source: bool,
+    /// Resizable column widths by column id ("key", "source", locale).
+    pub table_column_widths: std::collections::HashMap<String, f32>,
+    /// Cell currently being edited: (locale, entry-key display form).
+    pub editing_table_cell: Option<(String, String)>,
+    pub editing_table_text: String,
+    pub editing_table_error: Option<String>,
+    pub editing_table_focus_pending: bool,
     // First-open source-locale picker.
     pub show_source_picker: bool,
     pub source_picker_choice: Option<String>,
@@ -159,6 +175,16 @@ impl FluentEditorApp {
             drafts: None,
             view: View::Detail,
             dashboard_locale: None,
+            table_search: String::new(),
+            table_status_filter: None,
+            table_sort: fluent_editor::project::TableSort::KeyAsc,
+            table_hidden_locales: HashSet::new(),
+            table_show_source: true,
+            table_column_widths: std::collections::HashMap::new(),
+            editing_table_cell: None,
+            editing_table_text: String::new(),
+            editing_table_error: None,
+            editing_table_focus_pending: false,
             show_source_picker: false,
             source_picker_choice: None,
             source_picker_error: None,
@@ -204,6 +230,16 @@ impl FluentEditorApp {
         self.filter = StatusFilter::All;
         self.view = View::Detail;
         self.dashboard_locale = None;
+        self.table_search.clear();
+        self.table_status_filter = None;
+        self.table_sort = fluent_editor::project::TableSort::KeyAsc;
+        self.table_hidden_locales.clear();
+        self.table_show_source = true;
+        self.table_column_widths.clear();
+        self.editing_table_cell = None;
+        self.editing_table_text.clear();
+        self.editing_table_error = None;
+        self.editing_table_focus_pending = false;
     }
 
     pub fn open_path(&mut self, path: &Path) {
@@ -674,7 +710,9 @@ impl eframe::App for FluentEditorApp {
         });
 
         // Compute rows once per frame (also keeps the selection valid).
-        let rows = if self.project.is_some() {
+        // Only the detailed view needs them; table/dashboard compute
+        // their own snapshots.
+        let rows = if self.project.is_some() && self.view == View::Detail {
             self.fix_selection()
         } else {
             Vec::new()
@@ -774,7 +812,7 @@ impl FluentEditorApp {
                 ui.horizontal(|ui| {
                     // View tabs first (fixed width), then the truncating
                     // path in whatever remains, then the source label.
-                    for view in [View::Detail, View::Dashboard] {
+                    for view in [View::Detail, View::Table, View::Dashboard] {
                         let selected = self.view == view;
                         let button = if selected {
                             egui::Button::new(RichText::new(view.label()).strong()).fill(ACCENT)
@@ -894,6 +932,7 @@ impl FluentEditorApp {
         }
         self.banners(ui);
         match self.view {
+            View::Table => self.table_view(ui),
             View::Dashboard => self.dashboard_view(ui),
             View::Detail => {
                 self.ensure_drafts();

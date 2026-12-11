@@ -9,6 +9,7 @@ mod dialogs;
 mod editor;
 mod layout;
 mod sidebar;
+mod table;
 mod theme;
 
 pub use app::FluentEditorApp;
