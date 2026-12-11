@@ -132,8 +132,13 @@ pub struct FluentEditorApp {
     pub table_show_source: bool,
     /// Resizable column widths by column id ("key", "source", locale).
     pub table_column_widths: std::collections::HashMap<String, f32>,
-    /// Cell currently being edited: (locale, entry-key display form).
-    pub editing_table_cell: Option<(String, String)>,
+    /// File filter for the table view (`None` = all files, as in the
+    /// mockup's global table).
+    pub table_file_filter: Option<PathBuf>,
+    /// Cell currently being edited: (locale, catalog file, entry-key
+    /// display form). The file matters now that the table spans all
+    /// catalogs — the same key can occur in several files.
+    pub editing_table_cell: Option<(String, PathBuf, String)>,
     pub editing_table_text: String,
     pub editing_table_error: Option<String>,
     pub editing_table_focus_pending: bool,
@@ -177,6 +182,7 @@ impl FluentEditorApp {
             view: View::Editor,
             overview_locale: None,
             table_search: String::new(),
+            table_file_filter: None,
             table_status_filter: None,
             table_sort: fluent_editor::project::TableSort::KeyAsc,
             table_hidden_locales: HashSet::new(),
@@ -242,6 +248,7 @@ impl FluentEditorApp {
         self.view = View::Editor;
         self.overview_locale = None;
         self.table_search.clear();
+        self.table_file_filter = None;
         self.table_status_filter = None;
         self.table_sort = fluent_editor::project::TableSort::KeyAsc;
         self.table_hidden_locales.clear();

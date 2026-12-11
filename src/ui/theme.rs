@@ -5,7 +5,7 @@
 use eframe::egui::{
     Align, Align2, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Label, Margin, Painter, Rect, Response, RichText, Sense, Stroke, StrokeKind,
-    TextStyle, Theme, Ui, Visuals, pos2, vec2,
+    TextStyle, Theme, Ui, UiBuilder, Visuals, pos2, vec2,
 };
 
 use fluent_editor::catalog::{MessageStatus, Severity};
@@ -24,9 +24,6 @@ pub const REVIEW: Color32 = Color32::from_rgb(0xB4, 0x53, 0x09);
 pub const REVIEW_SOFT: Color32 = Color32::from_rgb(0xF9, 0xF0, 0xE1);
 pub const MISSING: Color32 = Color32::from_rgb(0xC0, 0x26, 0x2D);
 pub const MISSING_SOFT: Color32 = Color32::from_rgb(0xFB, 0xEA, 0xEB);
-
-// Legacy name kept while the remaining views migrate to the tokens above.
-pub const MUTED_BADGE: Color32 = MUTED;
 
 /// Font family names registered by [`apply`]; egui has no notion of
 /// font weight, so SemiBold/Bold are separate families selected
@@ -256,12 +253,16 @@ pub fn bar(ui: &mut Ui, width: f32, height: f32, fraction: f32, fill: Color32) -
 /// Mini labeled bar: "Translated ▬▬▬ 100%" (sidebar + table header).
 /// Sized from the entry width so label + bar + percentage (and the
 /// spacing between them) never overflow the available row width.
+/// The row is exactly 14px tall (a plain `ui.horizontal` row would
+/// take the full 36px interact height).
 pub fn mini_bar(ui: &mut Ui, label: &str, fraction: f32, color: Color32) {
     let fraction = fraction.clamp(0.0, 1.0);
     let spacing = ui.spacing().item_spacing.x;
     let total = ui.available_width();
     let bar_width = (total - 62.0 - 32.0 - 2.0 * spacing).max(0.0);
-    ui.horizontal(|ui| {
+    let (rect, _) = ui.allocate_exact_size(vec2(total, 14.0), Sense::hover());
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+    child.horizontal(|ui| {
         ui.add_sized(
             [62.0, 14.0],
             Label::new(text(label, 11.0, MUTED)).halign(Align::Min),
@@ -446,18 +447,6 @@ pub fn severity_color(severity: Severity) -> Color32 {
         Severity::Error => MISSING,
         Severity::Warning => REVIEW,
     }
-}
-
-/// Effective-status badge (Missing / Invalid / Translated / Approved /
-/// Needs Review), always text + color so meaning never depends on color
-/// alone. Small and quiet so lists stay scannable.
-pub fn translation_status_badge(ui: &mut Ui, status: TranslationStatus) {
-    ui.label(semi(status.label(), 12.0, translation_status_color(status)));
-}
-
-/// Colored word label used for all the small badges (Source, Term, …).
-pub fn word_badge(ui: &mut Ui, text: &str, color: Color32) {
-    ui.label(RichText::new(text).size(11.0).color(color));
 }
 
 #[cfg(test)]
