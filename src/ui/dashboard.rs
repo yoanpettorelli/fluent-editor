@@ -103,7 +103,7 @@ fn header_row(ui: &mut Ui, widths: &[f32], first: &str) {
         for (i, width) in widths.iter().enumerate() {
             let text = if i == 0 { first } else { STATS_HEADERS[i] };
             ui.allocate_ui(egui::vec2(*width, 18.0), |ui| {
-                ui.add(Label::new(RichText::new(text).strong().weak()).truncate());
+                ui.add(Label::new(RichText::new(text).weak().size(11.0)).truncate());
             });
         }
     });
@@ -125,6 +125,7 @@ fn progress_cell(ui: &mut Ui, width: f32, progress: &Progress) {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::ProgressBar::new(progress.fraction())
+                        .desired_height(5.0)
                         .desired_width((width - 52.0).max(40.0)),
                 );
                 ui.label(format!("{}%", progress.percent()));
@@ -202,18 +203,19 @@ impl FluentEditorApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading(RichText::new("Dashboard").size(20.0));
+                ui.label(RichText::new("Dashboard").strong().size(16.0));
                 ui.label(
                     RichText::new(
-                        "Translation coverage and approval state across every language \
-                         and catalog. Approved means the current text matches an \
-                         approval record; Needs Review means it changed since approval.",
+                        "Coverage and approval state per language and file. \
+                         Needs Review = changed since approval.",
                     )
-                    .weak(),
+                    .weak()
+                    .size(12.0),
                 );
                 ui.add_space(10.0);
 
-                // Summary cards wrap as a row instead of overflowing.
+                // Flat summary stats (no card boxes), separated by
+                // hairlines, wrapping as a row instead of overflowing.
                 ui.horizontal_wrapped(|ui| {
                     let cards: [(&str, String); 6] = [
                         (
@@ -239,22 +241,20 @@ impl FluentEditorApp {
                         ),
                         ("Needs review", summary.needs_review.to_string()),
                     ];
-                    for (label, value) in cards {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(120.0);
-                            ui.label(RichText::new(label).weak().size(12.0));
-                            ui.label(RichText::new(value).strong().size(16.0));
+                    for (index, (label, value)) in cards.into_iter().enumerate() {
+                        if index > 0 {
+                            ui.separator();
+                        }
+                        ui.scope(|ui| {
+                            ui.set_min_width(105.0);
+                            ui.label(RichText::new(label).weak().size(11.0));
+                            ui.label(RichText::new(value).strong().size(17.0));
                         });
                     }
                 });
 
-                ui.add_space(14.0);
-                ui.heading(RichText::new("By language").size(16.0));
-                ui.label(
-                    RichText::new("Select a language to inspect its files below (and edit it).")
-                        .weak()
-                        .size(12.0),
-                );
+                ui.add_space(16.0);
+                ui.label(RichText::new("By language").strong().size(13.0));
                 let widths = stats_widths(ui);
                 header_row(ui, &widths, STATS_HEADERS[0]);
                 ui.separator();
@@ -279,7 +279,11 @@ impl FluentEditorApp {
                     if ui
                         .add_enabled(
                             !selected,
-                            egui::Button::new(format!("Inspect {} files", row.locale)).small(),
+                            egui::Button::new(
+                                RichText::new("Inspect files").color(ACCENT).size(12.0),
+                            )
+                            .frame(false)
+                            .small(),
                         )
                         .clicked()
                     {
@@ -290,9 +294,13 @@ impl FluentEditorApp {
                     ui.separator();
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(16.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.heading(RichText::new(format!("By file — {dash_locale}")).size(16.0));
+                    ui.label(
+                        RichText::new(format!("By file — {dash_locale}"))
+                            .strong()
+                            .size(13.0),
+                    );
                     let mut chosen: Option<String> = None;
                     ComboBox::from_id_salt("dashboard_locale")
                         .selected_text(dash_locale.clone())
@@ -330,7 +338,11 @@ impl FluentEditorApp {
                         stats_cells(ui, &widths, &row.progress, false);
                     });
                     if ui
-                        .add(egui::Button::new("Open in editor").fill(ACCENT).small())
+                        .add(
+                            egui::Button::new(RichText::new("Open").color(ACCENT).size(12.0))
+                                .frame(false)
+                                .small(),
+                        )
                         .clicked()
                     {
                         self.selected_file = Some(row.relative_path.clone());
