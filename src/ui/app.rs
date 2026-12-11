@@ -8,17 +8,14 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, CentralPanel, Key, Label, Panel, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{self, CentralPanel, Key, Panel, RichText, Ui};
 
 use fluent_editor::catalog::{
-    AstEntry, EntryKey, MessageStatus, PatternPart, entry_comment, entry_parts, pattern_to_text,
+    AstEntry, EntryKey, PatternPart, entry_comment, entry_parts, pattern_to_text,
 };
 use fluent_editor::project::Project;
 
-use super::theme::{
-    ACCENT, APPROVED, BG, INK, MISSING, MUTED, SURFACE, bold, semi, status_color, text,
-    translation_status_badge,
-};
+use super::theme::{ACCENT, APPROVED, BG, INK, MISSING, MUTED, SURFACE, bold, semi, text};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusFilter {
@@ -728,16 +725,6 @@ impl eframe::App for FluentEditorApp {
             self.confirm_quit = true;
         }
 
-        // Compute rows once per frame (also keeps the selection valid).
-        // Only the editor view needs them; table/overview compute
-        // their own snapshots.
-        let rows = if self.project.is_some() && self.view == View::Editor {
-            self.fix_selection()
-        } else {
-            Vec::new()
-        };
-        let has_project = self.project.is_some();
-
         if self.project.is_some() {
             Panel::left("sidebar")
                 .exact_size(232.0)
@@ -749,16 +736,6 @@ impl eframe::App for FluentEditorApp {
                 )
                 .show(ui, |ui| {
                     self.sidebar(ui);
-                });
-        }
-
-        if has_project && self.view == View::Editor {
-            Panel::left("message_list")
-                .resizable(true)
-                .default_size(330.0)
-                .size_range(egui::Rangef::new(250.0, 460.0))
-                .show(ui, |ui| {
-                    self.message_list(ui, rows);
                 });
         }
 
@@ -869,200 +846,8 @@ impl FluentEditorApp {
             View::Table => self.table_view(ui),
             View::Overview => self.overview_view(ui),
             View::Editor => {
-                self.ensure_drafts();
-                let rows = self.visible_rows();
-                self.editor_header(ui, &rows);
-                ui.separator();
-                self.editor(ui);
+                self.editor_view(ui);
             }
-        }
-    }
-
-    fn editor_header(&mut self, ui: &mut Ui, rows: &[MessageRow]) {
-        let Some(project) = &self.project else { return };
-        let Some(rel) = &self.selected_file else {
-            return;
-        };
-        let Some(target) = &self.target_locale else {
-            return;
-        };
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(rel.display().to_string()).strong().size(14.0));
-            let progress = project.progress(target, Some(rel));
-            if progress.total > 0 {
-                ui.add(
-                    egui::ProgressBar::new(progress.fraction())
-                        .desired_height(5.0)
-                        .desired_width(120.0),
-                );
-                let mut progress_text = format!(
-                    "{} · {}% · {}/{} translated",
-                    target,
-                    progress.percent(),
-                    progress.translated,
-                    progress.total
-                );
-                if progress.approved > 0 {
-                    progress_text.push_str(&format!(" · {} approved", progress.approved));
-                }
-                if progress.needs_review > 0 {
-                    progress_text.push_str(&format!(" · {} needs review", progress.needs_review));
-                }
-                ui.label(RichText::new(progress_text).weak().size(12.0));
-            } else {
-                ui.label(RichText::new(target.to_string()).weak().size(12.0));
-            }
-            if project.is_source_locale(target) {
-                ui.label(RichText::new("source locale").weak().italics().size(12.0));
-            }
-        });
-
-        // Per-file parse diagnostics, if any.
-        let mut diagnostic_lines: Vec<String> = Vec::new();
-        if let Some(source_file) = project.source_file(rel) {
-            for d in source_file.parse_errors.iter().take(3) {
-                diagnostic_lines.push(format!(
-                    "Source {}:{}:{} — {}",
-                    rel.display(),
-                    d.line,
-                    d.column,
-                    d.message
-                ));
-            }
-        }
-        if let Some(target_file) = project.file_for(target, rel) {
-            for d in target_file.parse_errors.iter().take(3) {
-                diagnostic_lines.push(format!(
-                    "Translation {}:{}:{} — {}",
-                    rel.display(),
-                    d.line,
-                    d.column,
-                    d.message
-                ));
-            }
-        }
-        for line in &diagnostic_lines {
-            ui.label(RichText::new(line).color(status_color(MessageStatus::Invalid)));
-        }
-
-        let target_missing =
-            project.file_for(target, rel).is_none() && !project.is_source_locale(target);
-        if target_missing {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "No {target} file yet — editing creates it from the source."
-                    ))
-                    .color(status_color(MessageStatus::Missing))
-                    .size(12.0),
-                );
-                if ui.add(egui::Button::new("Create file structure").small()).clicked() {
-                    let (rel2, target2) = (rel.clone(), target.clone());
-                    match self.project.as_mut().unwrap().sync_file(&target2, &rel2) {
-                        Ok(added) => {
-                            self.notice = Some(format!(
-                                "Created the {target2} file structure ({added} messages copied, marked untranslated)."
-                            ));
-                            self.drafts = None;
-                        }
-                        Err(err) => self.error = Some(err.to_string()),
-                    }
-                }
-            });
-        }
-
-        // Search + status filters (wrapped so the six filter chips and
-        // the count label reflow instead of overlapping at narrow widths).
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.search)
-                    .hint_text("Search…")
-                    .desired_width(220.0),
-            );
-            for filter in [
-                StatusFilter::All,
-                StatusFilter::Missing,
-                StatusFilter::Invalid,
-                StatusFilter::Translated,
-                StatusFilter::Approved,
-                StatusFilter::NeedsReview,
-            ] {
-                let selected = self.filter == filter;
-                if ui
-                    .selectable_label(selected, RichText::new(filter.label()).size(12.0))
-                    .clicked()
-                {
-                    self.filter = filter;
-                }
-            }
-            ui.label(
-                RichText::new(format!("{} of {}", rows.len(), self.all_rows().len()))
-                    .weak()
-                    .size(11.0),
-            );
-        });
-    }
-
-    fn message_list(&mut self, ui: &mut Ui, rows: Vec<MessageRow>) {
-        ui.label(RichText::new("Messages").weak().size(11.0));
-        ui.add_space(2.0);
-        {
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if rows.is_empty() {
-                        ui.add_space(16.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label("No messages match the current search and filter.");
-                            if ui.button("Clear search and filters").clicked() {
-                                self.search.clear();
-                                self.filter = StatusFilter::All;
-                            }
-                        });
-                        return;
-                    }
-                    for row in &rows {
-                        let selected = self
-                            .selected_entry
-                            .as_deref()
-                            .is_some_and(|s| s == row.key.to_string());
-                        let id_text = if row.key.is_term() {
-                            format!("-{}", row.key.id)
-                        } else {
-                            row.key.id.clone()
-                        };
-                        let label = egui::RichText::new(id_text).monospace().size(13.0);
-                        let mut clicked = false;
-                        // Wrapped: long ids push badges to the next line
-                        // instead of painting over them.
-                        ui.horizontal_wrapped(|ui| {
-                            let response = ui.selectable_label(selected, label);
-                            clicked = response.clicked();
-                            translation_status_badge(ui, row.status);
-                            if row.extra {
-                                ui.label(
-                                    RichText::new("not in source").weak().italics().size(11.0),
-                                );
-                            }
-                            if row.key.is_term() {
-                                ui.label(RichText::new("term").weak().size(11.0));
-                            }
-                        });
-                        if !row.preview.is_empty() {
-                            ui.add(
-                                Label::new(RichText::new(&row.preview).weak().size(11.0))
-                                    .truncate(),
-                            );
-                        }
-                        if clicked {
-                            self.selected_entry = Some(row.key.to_string());
-                            self.drafts = None;
-                            // Note: drafts rebuild next frame via ensure_drafts.
-                        }
-                        ui.add_space(3.0);
-                    }
-                });
         }
     }
 }

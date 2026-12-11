@@ -3,9 +3,9 @@
 //! flat — no shadows or gradients, one 8px corner radius, 1px borders.
 
 use eframe::egui::{
-    Align, Align2, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Frame, Label, Margin, Painter, Rect, Response, RichText, Sense, Stroke, TextStyle, Theme, Ui,
-    Visuals, pos2, vec2,
+    Align, Align2, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily,
+    FontId, Frame, Label, Margin, Painter, Rect, Response, RichText, Sense, Stroke, StrokeKind,
+    TextStyle, Theme, Ui, Visuals, pos2, vec2,
 };
 
 use fluent_editor::catalog::{MessageStatus, Severity};
@@ -19,8 +19,11 @@ pub const MUTED: Color32 = Color32::from_rgb(0x5B, 0x65, 0x77);
 pub const ACCENT: Color32 = Color32::from_rgb(0x34, 0x51, 0xD1);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xE8, 0xEC, 0xFB);
 pub const APPROVED: Color32 = Color32::from_rgb(0x13, 0x7A, 0x4B);
+pub const APPROVED_SOFT: Color32 = Color32::from_rgb(0xE6, 0xF5, 0xEC);
 pub const REVIEW: Color32 = Color32::from_rgb(0xB4, 0x53, 0x09);
+pub const REVIEW_SOFT: Color32 = Color32::from_rgb(0xF9, 0xF0, 0xE1);
 pub const MISSING: Color32 = Color32::from_rgb(0xC0, 0x26, 0x2D);
+pub const MISSING_SOFT: Color32 = Color32::from_rgb(0xFB, 0xEA, 0xEB);
 
 // Legacy name kept while the remaining views migrate to the tokens above.
 pub const MUTED_BADGE: Color32 = MUTED;
@@ -51,6 +54,13 @@ pub fn semi(text: impl Into<String>, size: f32, color: Color32) -> RichText {
 pub fn bold(text: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(text.into())
         .font(FontId::new(size, bold_family()))
+        .color(color)
+}
+
+/// JetBrains Mono SemiBold text — used for message keys.
+pub fn mono_semi(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text.into())
+        .font(FontId::new(size, mono_semibold_family()))
         .color(color)
 }
 
@@ -354,6 +364,65 @@ pub fn card(margin: i8) -> Frame {
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(margin))
+}
+
+/// Paint a flat card background (fill + 1px border, 8px radius) into
+/// an exactly allocated rect; pair with [`inner_rect`] for content.
+pub fn paint_card(painter: &Painter, rect: &Rect) {
+    painter.rect_filled(*rect, CornerRadius::same(8), SURFACE);
+    painter.rect_stroke(
+        *rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, BORDER),
+        StrokeKind::Inside,
+    );
+}
+
+/// `rect` shrunk by `margin` points on every side (content area of a
+/// manually painted card).
+pub fn inner_rect(rect: &Rect, margin: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(rect.left() + margin, rect.top() + margin),
+        pos2(rect.right() - margin, rect.bottom() - margin),
+    )
+}
+
+/// Width of `text` in `font` (for measured layouts: search field vs
+/// filter chips, toolbar budgeting).
+pub fn measure(ui: &Ui, text: &str, font: &FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), INK)
+        .size()
+        .x
+}
+
+/// Rounded status pill ("Translated", "Not approved", …).
+pub fn pill(ui: &mut Ui, label: &str, fg: Color32, bg: Color32, border: Option<Color32>) {
+    let mut frame = Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(10, 3));
+    if let Some(color) = border {
+        frame = frame.stroke(Stroke::new(1.0, color));
+    }
+    frame.show(ui, |ui| {
+        ui.label(semi(label, 12.0, fg));
+    });
+}
+
+/// Filter chip: accent-filled when active, white with border otherwise.
+pub fn chip(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let (fill, fg, stroke) = if active {
+        (ACCENT, Color32::WHITE, ACCENT)
+    } else {
+        (SURFACE, MUTED, BORDER)
+    };
+    ui.add(
+        Button::new(semi(label, 13.0, fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(18)),
+    )
 }
 
 pub fn status_color(status: MessageStatus) -> Color32 {

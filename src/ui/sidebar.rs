@@ -138,6 +138,7 @@ impl FluentEditorApp {
         ui.add_space(4.0);
         let files_height = (ui.available_height() - ACTIONS_HEIGHT).max(48.0);
         ScrollArea::vertical()
+            .id_salt("sidebar-files")
             .max_height(files_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {

@@ -144,6 +144,7 @@ impl FluentEditorApp {
         let show_selector = codes.len() > 1;
 
         ScrollArea::vertical()
+            .id_salt("overview-page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Headline + one-line status for the focus language.
