@@ -55,6 +55,7 @@ pub enum ProjectError {
     UnknownFile(PathBuf),
     Conflict(PathBuf),
     Render(RenderError),
+    CannotApprove(String),
 }
 
 impl fmt::Display for ProjectError {
@@ -93,6 +94,7 @@ impl fmt::Display for ProjectError {
                 path.display()
             ),
             ProjectError::Render(err) => write!(f, "{err}"),
+            ProjectError::CannotApprove(reason) => write!(f, "Cannot approve: {reason}"),
         }
     }
 }
@@ -120,9 +122,99 @@ pub struct LocaleCatalog {
     pub files: BTreeMap<PathBuf, CatalogFile>,
 }
 
+/// Effective status of one message in one target locale: the validation
+/// outcome ([`MessageStatus`]) refined by approval metadata.
+///
+/// * **Missing** — absent, cleared, or still an untranslated source copy.
+/// * **Invalid** — present but has validation errors.
+/// * **Translated** — present and valid, not (yet) approved.
+/// * **Approved** — present and valid, and the approval record's
+///   fingerprints still match the current target and source contents.
+/// * **Needs Review** — present and valid, but an approval exists whose
+///   fingerprints no longer match: the translation (or the source) was
+///   edited after approval, so the approval no longer covers this text.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TranslationStatus {
+    Missing,
+    Invalid,
+    Translated,
+    Approved,
+    NeedsReview,
+}
+
+impl TranslationStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            TranslationStatus::Missing => "Missing",
+            TranslationStatus::Invalid => "Invalid",
+            TranslationStatus::Translated => "Translated",
+            TranslationStatus::Approved => "Approved",
+            TranslationStatus::NeedsReview => "Needs Review",
+        }
+    }
+
+    /// Underlying validation status: every present-and-valid state
+    /// (Translated / Approved / Needs Review) is [`MessageStatus::Complete`].
+    pub fn base_status(self) -> MessageStatus {
+        match self {
+            TranslationStatus::Missing => MessageStatus::Missing,
+            TranslationStatus::Invalid => MessageStatus::Invalid,
+            TranslationStatus::Translated
+            | TranslationStatus::Approved
+            | TranslationStatus::NeedsReview => MessageStatus::Complete,
+        }
+    }
+
+    pub fn is_missing(self) -> bool {
+        matches!(self, TranslationStatus::Missing)
+    }
+    pub fn is_invalid(self) -> bool {
+        matches!(self, TranslationStatus::Invalid)
+    }
+    pub fn is_translated(self) -> bool {
+        matches!(self, TranslationStatus::Translated)
+    }
+    pub fn is_approved(self) -> bool {
+        matches!(self, TranslationStatus::Approved)
+    }
+    pub fn needs_review(self) -> bool {
+        matches!(self, TranslationStatus::NeedsReview)
+    }
+
+    /// How much attention this status needs, worst first — used to sort
+    /// table rows by their worst cell. Lower is worse.
+    pub fn severity_rank(self) -> u8 {
+        match self {
+            TranslationStatus::Invalid => 0,
+            TranslationStatus::NeedsReview => 1,
+            TranslationStatus::Missing => 2,
+            TranslationStatus::Translated => 3,
+            TranslationStatus::Approved => 4,
+        }
+    }
+}
+
+impl From<MessageStatus> for TranslationStatus {
+    fn from(status: MessageStatus) -> Self {
+        match status {
+            MessageStatus::Missing => TranslationStatus::Missing,
+            MessageStatus::Invalid => TranslationStatus::Invalid,
+            MessageStatus::Complete => TranslationStatus::Translated,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
+    /// Present and valid messages: plain Translated + Approved +
+    /// Needs Review. (Coverage: `fraction()` is based on this, so an
+    /// approval never lowers a locale's completion.)
     pub translated: usize,
+    /// Of `translated`, those whose approval record still matches.
+    pub approved: usize,
+    /// Of `translated`, those approved for text that has since changed
+    /// (on either the target or the source side).
+    pub needs_review: usize,
     pub total: usize,
     pub missing: usize,
     pub invalid: usize,
@@ -139,6 +231,39 @@ impl Progress {
     pub fn percent(&self) -> usize {
         (self.fraction() * 100.0).round() as usize
     }
+    /// Valid translations with no current approval (Translated +
+    /// Needs Review): work still awaiting a reviewer.
+    pub fn unapproved(&self) -> usize {
+        self.translated.saturating_sub(self.approved)
+    }
+    /// Approved share of the valid translations (`0.0` when there are
+    /// none yet) — the "approval coverage" shown on the dashboard.
+    pub fn approval_fraction(&self) -> f32 {
+        if self.translated == 0 {
+            0.0
+        } else {
+            self.approved as f32 / self.translated as f32
+        }
+    }
+    pub fn approval_percent(&self) -> usize {
+        (self.approval_fraction() * 100.0).round() as usize
+    }
+}
+
+/// Per-language statistics for the dashboard (source locale flagged so
+/// the UI can render it without approval columns).
+#[derive(Clone, Debug)]
+pub struct LocaleStats {
+    pub locale: String,
+    pub is_source: bool,
+    pub progress: Progress,
+}
+
+/// Per-file statistics within one language, for the dashboard.
+#[derive(Clone, Debug)]
+pub struct FileStats {
+    pub relative_path: PathBuf,
+    pub progress: Progress,
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +277,10 @@ pub struct SaveProblem {
 pub struct SaveReport {
     pub saved: Vec<PathBuf>,
     pub problems: Vec<SaveProblem>,
+    /// Whether dirty approval/seed metadata was written alongside the
+    /// catalogs. Kept out of `saved` (which counts catalog files) so
+    /// callers reporting "saved N files" stay accurate.
+    pub metadata_saved: bool,
 }
 
 impl SaveReport {
@@ -170,6 +299,10 @@ pub struct Project {
     /// preference (`.fluent-editor/project.meta`) rather than the
     /// heuristic guess used on a project's first-ever open.
     source_locale_saved: bool,
+    /// Approval records persisted in `.fluent-editor/state.tsv`,
+    /// separately from the catalogs (approvals are review state, not
+    /// translation content, and must never leak into `.ftl` files).
+    state: crate::metadata::StateStore,
     locales: BTreeMap<String, LocaleCatalog>,
 }
 
@@ -420,11 +553,13 @@ impl Project {
                     false,
                 ),
             };
+        let state = crate::metadata::StateStore::load(&root);
         Ok(Self {
             root,
             locales_root,
             source_locale,
             source_locale_saved,
+            state,
             locales,
         })
     }
@@ -508,9 +643,18 @@ impl Project {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.locales
-            .values()
-            .any(|l| l.files.values().any(|f| f.is_dirty()))
+        self.metadata_dirty()
+            || self
+                .locales
+                .values()
+                .any(|l| l.files.values().any(|f| f.is_dirty()))
+    }
+
+    /// Whether approval/seed metadata has changes not yet written to
+    /// `.fluent-editor/state.tsv`. (Approvals are saved immediately when
+    /// recorded; this covers seed bookkeeping from catalog edits.)
+    pub fn metadata_dirty(&self) -> bool {
+        self.state.is_dirty()
     }
 
     pub fn dirty_file_count(&self) -> usize {
@@ -543,6 +687,161 @@ impl Project {
         )
     }
 
+    /// Refine a validation status with approval metadata. A present,
+    /// valid translation is Approved only while its approval record's
+    /// target *and* source fingerprints still match the current
+    /// contents; any edit on either side demotes it to Needs Review.
+    /// Missing/Invalid always win over approval state, and the source
+    /// locale itself never carries approvals.
+    fn effective_status(
+        &self,
+        validation_status: MessageStatus,
+        target_locale: &str,
+        rel: &Path,
+        source_entry: &crate::catalog::AstEntry,
+        key: &EntryKey,
+    ) -> TranslationStatus {
+        let base: TranslationStatus = validation_status.into();
+        if !matches!(base, TranslationStatus::Translated)
+            || !self.locales.contains_key(target_locale)
+        {
+            return base;
+        }
+        if self.is_source_locale(target_locale) {
+            return base;
+        }
+        let approval_key = crate::metadata::ApprovalKey {
+            locale: target_locale.to_string(),
+            relative_path: rel.to_path_buf(),
+            entry_key: key.clone(),
+        };
+        let Some(record) = self.state.approval(&approval_key) else {
+            return base;
+        };
+        let target_entry = self
+            .file_for(target_locale, rel)
+            .and_then(|f| f.get_entry(key));
+        let current = crate::metadata::ApprovalRecord {
+            target_hash: crate::metadata::entry_fingerprint(target_entry),
+            source_hash: crate::metadata::entry_fingerprint(Some(source_entry)),
+        };
+        if current == *record {
+            TranslationStatus::Approved
+        } else {
+            TranslationStatus::NeedsReview
+        }
+    }
+
+    /// Effective status (validation + approval) of one source entry in
+    /// one target locale — see [`TranslationStatus`].
+    pub fn translation_status(
+        &self,
+        target_locale: &str,
+        rel: &Path,
+        source_entry: &crate::catalog::AstEntry,
+        key: &EntryKey,
+    ) -> TranslationStatus {
+        let validation = self.validate(target_locale, rel, source_entry, key);
+        self.effective_status(validation.status, target_locale, rel, source_entry, key)
+    }
+
+    /// The stored approval record for one message, if any. Note a record
+    /// can exist while the status is Needs Review (stale fingerprints)
+    /// or even Missing/Invalid — the record alone never implies approval.
+    pub fn approval_record(
+        &self,
+        target_locale: &str,
+        rel: &Path,
+        key: &EntryKey,
+    ) -> Option<&crate::metadata::ApprovalRecord> {
+        self.state.approval(&crate::metadata::ApprovalKey {
+            locale: target_locale.to_string(),
+            relative_path: rel.to_path_buf(),
+            entry_key: key.clone(),
+        })
+    }
+
+    /// Approve the current target text of one message: records target
+    /// and source fingerprints in the separate metadata store (saved
+    /// immediately) so later edits on either side demote the message to
+    /// Needs Review. Only a present, valid translation of a source
+    /// message in a non-source locale can be approved.
+    pub fn approve(
+        &mut self,
+        target_locale: &str,
+        rel: &Path,
+        key: &EntryKey,
+    ) -> Result<(), ProjectError> {
+        if self.is_source_locale(target_locale) {
+            return Err(ProjectError::CannotApprove(
+                "the source locale does not need approval".to_string(),
+            ));
+        }
+        let Some(source_entry) = self.source_file(rel).and_then(|f| f.get_entry(key)) else {
+            return Err(ProjectError::CannotApprove(format!(
+                "message {key} does not exist in the source catalog {}",
+                rel.display()
+            )));
+        };
+        let validation = self.validate(target_locale, rel, source_entry, key);
+        if validation.status != MessageStatus::Complete {
+            return Err(ProjectError::CannotApprove(format!(
+                "message {key} in {target_locale} is {}, not translated and valid",
+                match validation.status {
+                    MessageStatus::Missing => "missing",
+                    MessageStatus::Invalid => "invalid",
+                    MessageStatus::Complete => "translated",
+                }
+            )));
+        }
+        let target_entry = self
+            .file_for(target_locale, rel)
+            .and_then(|f| f.get_entry(key));
+        let record = crate::metadata::ApprovalRecord {
+            target_hash: crate::metadata::entry_fingerprint(target_entry),
+            source_hash: crate::metadata::entry_fingerprint(Some(source_entry)),
+        };
+        let approval_key = crate::metadata::ApprovalKey {
+            locale: target_locale.to_string(),
+            relative_path: rel.to_path_buf(),
+            entry_key: key.clone(),
+        };
+        let was_dirty = self.state.is_dirty();
+        let previous = self.state.set_approval(approval_key.clone(), record);
+        if let Err(err) = self.state.save(&self.root) {
+            self.state.restore_approval(approval_key, previous);
+            self.state.set_dirty(was_dirty);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Remove any approval for one message (the message drops back to
+    /// Translated). Saved immediately, like [`Self::approve`]; revoking
+    /// a message that was never approved is a no-op success.
+    pub fn revoke_approval(
+        &mut self,
+        target_locale: &str,
+        rel: &Path,
+        key: &EntryKey,
+    ) -> Result<(), ProjectError> {
+        let approval_key = crate::metadata::ApprovalKey {
+            locale: target_locale.to_string(),
+            relative_path: rel.to_path_buf(),
+            entry_key: key.clone(),
+        };
+        let was_dirty = self.state.is_dirty();
+        let Some(previous) = self.state.remove_approval(&approval_key) else {
+            return Ok(());
+        };
+        if let Err(err) = self.state.save(&self.root) {
+            self.state.restore_approval(approval_key, Some(previous));
+            self.state.set_dirty(was_dirty);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Translation progress of a locale (terms excluded), optionally
     /// restricted to one catalog file.
     pub fn progress(&self, target_locale: &str, only_rel: Option<&Path>) -> Progress {
@@ -559,14 +858,57 @@ impl Project {
                 }
                 progress.total += 1;
                 let validation = self.validate(target_locale, rel, entry.entry, &entry.key);
-                match validation.status {
-                    MessageStatus::Complete => progress.translated += 1,
-                    MessageStatus::Missing => progress.missing += 1,
-                    MessageStatus::Invalid => progress.invalid += 1,
+                match self.effective_status(
+                    validation.status,
+                    target_locale,
+                    rel,
+                    entry.entry,
+                    &entry.key,
+                ) {
+                    TranslationStatus::Missing => progress.missing += 1,
+                    TranslationStatus::Invalid => progress.invalid += 1,
+                    TranslationStatus::Translated => progress.translated += 1,
+                    TranslationStatus::Approved => {
+                        progress.translated += 1;
+                        progress.approved += 1;
+                    }
+                    TranslationStatus::NeedsReview => {
+                        progress.translated += 1;
+                        progress.needs_review += 1;
+                    }
                 }
             }
         }
         progress
+    }
+
+    /// Translation + approval statistics for every locale, in locale
+    /// order (the source locale included, flagged `is_source`).
+    pub fn stats_by_locale(&self) -> Vec<LocaleStats> {
+        self.locales
+            .keys()
+            .map(|code| LocaleStats {
+                is_source: self.is_source_locale(code),
+                progress: self.progress(code, None),
+                locale: code.clone(),
+            })
+            .collect()
+    }
+
+    /// Translation + approval statistics per source catalog file within
+    /// one locale (empty for an unknown locale).
+    pub fn stats_by_file(&self, target_locale: &str) -> Vec<FileStats> {
+        if !self.locales.contains_key(target_locale) {
+            return Vec::new();
+        }
+        self.source_catalog()
+            .files
+            .keys()
+            .map(|rel| FileStats {
+                progress: self.progress(target_locale, Some(rel)),
+                relative_path: rel.clone(),
+            })
+            .collect()
     }
 
     /// Get (drawing from the source structure if absent) the target file
@@ -752,6 +1094,20 @@ impl Project {
                         conflict: false,
                     });
                 }
+            }
+        }
+        // Persist approval/seed metadata alongside the catalogs so both
+        // halves of the project reach disk together. A failure here is
+        // reported like a file failure (the metadata stays dirty and a
+        // retry is possible); it never silently drops approvals.
+        if self.state.is_dirty() {
+            match self.state.save(&self.root) {
+                Ok(()) => report.metadata_saved = true,
+                Err(err) => report.problems.push(SaveProblem {
+                    path: crate::metadata::state_path(&self.root),
+                    message: format!("Could not save approval metadata: {err}"),
+                    conflict: false,
+                }),
             }
         }
         report

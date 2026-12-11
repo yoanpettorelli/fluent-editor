@@ -16,8 +16,10 @@
 //! than failing the open, and missing files simply mean "no preference /
 //! no records yet".
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::catalog::{AstEntry, EntryKey, entry_parts, pattern_to_text};
 use crate::project::{ProjectError, atomic_write};
 
 /// Directory (at the project root) holding all editor metadata.
@@ -106,6 +108,181 @@ pub fn save_source_locale(root: &Path, code: &str) -> Result<(), ProjectError> {
     atomic_write(&path, &contents)
 }
 
+/// Stable 64-bit FNV-1a hash. Unlike `DefaultHasher` this is defined by
+/// us, so hashes written to `state.tsv` keep meaning the same thing
+/// across Rust versions and runs — approval records depend on that.
+pub fn stable_hash(text: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Content fingerprint of one entry: a hash of its parts' canonical
+/// pattern texts (value, then attributes). `None` (absent entry) hashes
+/// like an entry with no parts. Two entries with the same fingerprint
+/// have the same editable content; formatting-only differences in the
+/// `.ftl` file collapse because [`pattern_to_text`] canonicalizes.
+pub fn entry_fingerprint(entry: Option<&AstEntry>) -> u64 {
+    let Some(entry) = entry else {
+        return stable_hash("");
+    };
+    let joined = entry_parts(entry)
+        .iter()
+        .map(|(part, pattern)| format!("{}={}", part.label(), pattern_to_text(pattern)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    stable_hash(&joined)
+}
+
+/// Identity of one approval: a message in one file of one locale.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ApprovalKey {
+    pub locale: String,
+    pub relative_path: PathBuf,
+    pub entry_key: EntryKey,
+}
+
+/// One approval: fingerprints of the target and source entry contents at
+/// approval time. The approval is *current* only while both still match;
+/// any later edit to either side makes it stale (Needs Review).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApprovalRecord {
+    pub target_hash: u64,
+    pub source_hash: u64,
+}
+
+fn path_field(path: &Path) -> String {
+    escape_field(&path.to_string_lossy().replace('\\', "/"))
+}
+
+fn path_from_field(field: &str) -> PathBuf {
+    PathBuf::from(unescape_field(field))
+}
+
+/// Approval records for a project, persisted in `state.tsv`.
+///
+/// On-disk format, one record per line, tab-separated, fields escaped
+/// with [`escape_field`]:
+///
+/// ```text
+/// v1<TAB>A<TAB>{locale}<TAB>{relative/path.ftl}<TAB>{entry-key}<TAB>{target_hash:016x}<TAB>{source_hash:016x}
+/// ```
+///
+/// Loading is lenient: a missing file means no records, and malformed
+/// lines are skipped, so hand-edited or partially written metadata can
+/// never make a project unopenable (worst case, an approval is lost and
+/// the message shows as Translated/Needs Review instead).
+#[derive(Clone, Debug, Default)]
+pub struct StateStore {
+    approvals: BTreeMap<ApprovalKey, ApprovalRecord>,
+    dirty: bool,
+}
+
+impl StateStore {
+    /// Load records for the project rooted at `root` (empty if none).
+    pub fn load(root: &Path) -> Self {
+        let mut store = Self::default();
+        let Ok(text) = std::fs::read_to_string(state_path(root)) else {
+            return store;
+        };
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() != 7 || fields[0] != "v1" || fields[1] != "A" {
+                continue;
+            }
+            let (Ok(target_hash), Ok(source_hash)) = (
+                u64::from_str_radix(fields[5], 16),
+                u64::from_str_radix(fields[6], 16),
+            ) else {
+                continue;
+            };
+            store.approvals.insert(
+                ApprovalKey {
+                    locale: unescape_field(fields[2]),
+                    relative_path: path_from_field(fields[3]),
+                    entry_key: EntryKey::parse(&unescape_field(fields[4])),
+                },
+                ApprovalRecord {
+                    target_hash,
+                    source_hash,
+                },
+            );
+        }
+        store
+    }
+
+    /// Write all records atomically. Clears the dirty flag on success.
+    pub fn save(&mut self, root: &Path) -> Result<(), ProjectError> {
+        let mut out = String::new();
+        for (key, record) in &self.approvals {
+            out.push_str(&format!(
+                "v1\tA\t{}\t{}\t{}\t{:016x}\t{:016x}\n",
+                escape_field(&key.locale),
+                path_field(&key.relative_path),
+                escape_field(&key.entry_key.to_string()),
+                record.target_hash,
+                record.source_hash,
+            ));
+        }
+        atomic_write(&state_path(root), &out)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn approval(&self, key: &ApprovalKey) -> Option<&ApprovalRecord> {
+        self.approvals.get(key)
+    }
+
+    /// Record an approval, returning the previous record (for rollback
+    /// when the immediate save fails).
+    pub fn set_approval(
+        &mut self,
+        key: ApprovalKey,
+        record: ApprovalRecord,
+    ) -> Option<ApprovalRecord> {
+        let previous = self.approvals.insert(key, record);
+        self.dirty = true;
+        previous
+    }
+
+    /// Remove an approval, returning the removed record (for rollback).
+    /// Removing a non-existent approval is not a change.
+    pub fn remove_approval(&mut self, key: &ApprovalKey) -> Option<ApprovalRecord> {
+        let previous = self.approvals.remove(key);
+        if previous.is_some() {
+            self.dirty = true;
+        }
+        previous
+    }
+
+    /// Restore a record after a failed save (undo of set/remove).
+    pub(crate) fn restore_approval(&mut self, key: ApprovalKey, record: Option<ApprovalRecord>) {
+        match record {
+            Some(record) => {
+                self.approvals.insert(key, record);
+            }
+            None => {
+                self.approvals.remove(&key);
+            }
+        }
+    }
+
+    /// Restore a previously captured dirty flag (rollback after a failed
+    /// immediate save must not lose changes pending from before).
+    pub(crate) fn set_dirty(&mut self, dirty: bool) {
+        self.dirty = dirty;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +301,49 @@ mod tests {
     fn unescape_is_lenient() {
         assert_eq!(unescape_field("a\\xb"), "axb");
         assert_eq!(unescape_field("trailing\\"), "trailing\\");
+    }
+
+    #[test]
+    fn stable_hash_is_deterministic_and_content_sensitive() {
+        assert_eq!(stable_hash("hello"), stable_hash("hello"));
+        assert_ne!(stable_hash("hello"), stable_hash("hellp"));
+        assert_ne!(stable_hash(""), stable_hash("hello"));
+    }
+
+    #[test]
+    fn state_store_roundtrips_and_skips_garbage() {
+        let root =
+            std::env::temp_dir().join(format!("fluent-editor-meta-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = ApprovalKey {
+            locale: "fr".to_string(),
+            relative_path: PathBuf::from("browser/menu.ftl"),
+            entry_key: EntryKey::term("brand-name"),
+        };
+        let record = ApprovalRecord {
+            target_hash: 0x0123_4567_89ab_cdef,
+            source_hash: 42,
+        };
+        let mut store = StateStore::default();
+        assert!(store.approval(&key).is_none());
+        store.set_approval(key.clone(), record);
+        assert!(store.is_dirty());
+        store.save(&root).unwrap();
+        assert!(!store.is_dirty());
+
+        let loaded = StateStore::load(&root);
+        assert_eq!(loaded.approval(&key), Some(&record));
+
+        // Appending garbage lines must not break loading.
+        let path = state_path(&root);
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("garbage line\nv1\tA\tbad\nv9\tA\tfr\tx\ty\tzz\tzz\n");
+        std::fs::write(&path, text).unwrap();
+        let reloaded = StateStore::load(&root);
+        assert_eq!(reloaded.approval(&key), Some(&record));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

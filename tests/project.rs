@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fluent_editor::catalog::{EntryKey, PatternPart};
-use fluent_editor::project::Project;
+use fluent_editor::project::{Project, TranslationStatus};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -352,6 +352,227 @@ fn stale_or_malformed_saved_source_locale_falls_back_to_heuristic() {
     let project = Project::open(&tmp.0).unwrap();
     assert_eq!(project.source_locale(), "en-US");
     assert!(!project.has_saved_source_locale());
+}
+
+fn status_of(project: &Project, locale: &str, rel: &str, id: &str) -> TranslationStatus {
+    let key = EntryKey::message(id);
+    let rel = Path::new(rel);
+    let source = project
+        .source_file(rel)
+        .and_then(|f| f.get_entry(&key))
+        .expect("source entry")
+        .clone();
+    project.translation_status(locale, rel, &source, &key)
+}
+
+#[test]
+fn approval_lifecycle_translated_approved_needs_review() {
+    let tmp = TempDir::new("approve-lifecycle");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\nbye = Bye\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\nbye = Au revoir\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+    let hello = EntryKey::message("hello");
+
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Translated
+    );
+    let progress = project.progress("fr", None);
+    assert_eq!(progress.translated, 2);
+    assert_eq!(progress.approved, 0);
+    assert_eq!(progress.unapproved(), 2);
+    assert_eq!(progress.approval_percent(), 0);
+
+    project.approve("fr", rel, &hello).unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Approved
+    );
+    let progress = project.progress("fr", None);
+    // Approval never lowers coverage: translated still counts it.
+    assert_eq!(progress.translated, 2);
+    assert_eq!(progress.approved, 1);
+    assert_eq!(progress.unapproved(), 1);
+    assert_eq!(progress.approval_percent(), 50);
+    assert_eq!(progress.percent(), 100);
+
+    // Editing the approved translation invalidates the approval.
+    project
+        .apply_edit("fr", rel, &hello, &value_part("Salut"))
+        .unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::NeedsReview
+    );
+    let progress = project.progress("fr", None);
+    assert_eq!(progress.needs_review, 1);
+    assert_eq!(progress.approved, 0);
+    assert_eq!(progress.translated, 2);
+
+    // Restoring the exact approved text makes the approval current again.
+    project
+        .apply_edit("fr", rel, &hello, &value_part("Bonjour"))
+        .unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Approved
+    );
+
+    // Revoking drops back to plain Translated.
+    project.revoke_approval("fr", rel, &hello).unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "hello"),
+        TranslationStatus::Translated
+    );
+    // Revoking again is a no-op success.
+    project.revoke_approval("fr", rel, &hello).unwrap();
+}
+
+#[test]
+fn approval_persists_separately_from_catalog_across_reopen() {
+    let tmp = TempDir::new("approve-persist");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+    let catalog_before = tmp.read("locales/fr/app.ftl");
+
+    let mut project = Project::open(&tmp.0).unwrap();
+    project
+        .approve("fr", Path::new("app.ftl"), &EntryKey::message("hello"))
+        .unwrap();
+    // The catalog itself is untouched by approval…
+    assert_eq!(tmp.read("locales/fr/app.ftl"), catalog_before);
+    // …the record lives in the separate metadata file.
+    let state = tmp.read(".fluent-editor/state.tsv");
+    assert!(state.contains("A\tfr\tapp.ftl\thello"), "{state}");
+    assert!(!project.is_dirty(), "approval was saved immediately");
+
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "hello"),
+        TranslationStatus::Approved
+    );
+}
+
+#[test]
+fn source_edit_after_approval_needs_review_after_reopen() {
+    let tmp = TempDir::new("approve-source-changed");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    project
+        .approve("fr", Path::new("app.ftl"), &EntryKey::message("hello"))
+        .unwrap();
+
+    // Someone edits the source wording behind the approver's back.
+    tmp.write("locales/en-US/app.ftl", "hello = Hello there\n");
+    let reopened = Project::open(&tmp.0).unwrap();
+    assert_eq!(
+        status_of(&reopened, "fr", "app.ftl", "hello"),
+        TranslationStatus::NeedsReview
+    );
+}
+
+#[test]
+fn cannot_approve_missing_invalid_or_source() {
+    let tmp = TempDir::new("approve-rejections");
+    tmp.write(
+        "locales/en-US/app.ftl",
+        "welcome = Welcome, { $name }!\nbye = Bye\n",
+    );
+    // welcome is invalid (dropped placeholder); bye is missing entirely.
+    tmp.write("locales/fr/app.ftl", "welcome = Bienvenue !\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = Path::new("app.ftl");
+    assert!(
+        project
+            .approve("fr", rel, &EntryKey::message("welcome"))
+            .is_err()
+    );
+    assert!(
+        project
+            .approve("fr", rel, &EntryKey::message("bye"))
+            .is_err()
+    );
+    assert!(
+        project
+            .approve("en-US", rel, &EntryKey::message("welcome"))
+            .is_err()
+    );
+    assert!(
+        project
+            .approve("fr", rel, &EntryKey::message("nope"))
+            .is_err()
+    );
+
+    // Clearing an approved translation reports Missing, not Approved.
+    tmp.write("locales/fr/app.ftl", "bye = Au revoir\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let bye = EntryKey::message("bye");
+    project.approve("fr", rel, &bye).unwrap();
+    project
+        .apply_edit("fr", rel, &bye, &value_part(""))
+        .unwrap();
+    assert_eq!(
+        status_of(&project, "fr", "app.ftl", "bye"),
+        TranslationStatus::Missing
+    );
+}
+
+#[test]
+fn dashboard_stats_per_locale_and_file() {
+    let tmp = TempDir::new("dashboard-stats");
+    tmp.write(
+        "locales/en-US/app.ftl",
+        "welcome = Welcome, { $name }!\nbye = Bye\n",
+    );
+    tmp.write("locales/en-US/menu.ftl", "file = File\n");
+    tmp.write(
+        "locales/fr/app.ftl",
+        "welcome = Bienvenue, { $name } !\nbye = Au revoir\n",
+    );
+    tmp.write("locales/fr/menu.ftl", "file = Fichier\n");
+    tmp.write(
+        "locales/de/app.ftl",
+        "welcome = Willkommen !\nbye = Tschüss\n",
+    );
+    let mut project = Project::open(&tmp.0).unwrap();
+    project
+        .approve("fr", Path::new("app.ftl"), &EntryKey::message("welcome"))
+        .unwrap();
+
+    let by_locale = project.stats_by_locale();
+    assert_eq!(by_locale.len(), 3);
+    let fr = by_locale.iter().find(|s| s.locale == "fr").unwrap();
+    assert!(!fr.is_source);
+    assert_eq!(fr.progress.total, 3);
+    assert_eq!(fr.progress.translated, 3);
+    assert_eq!(fr.progress.approved, 1);
+    let de = by_locale.iter().find(|s| s.locale == "de").unwrap();
+    assert_eq!(de.progress.invalid, 1);
+    assert_eq!(de.progress.missing, 1);
+    assert_eq!(de.progress.translated, 1);
+    let en = by_locale.iter().find(|s| s.is_source).unwrap();
+    assert_eq!(en.locale, "en-US");
+    assert_eq!(en.progress.approved, 0);
+    assert_eq!(en.progress.translated, 3);
+
+    let fr_files = project.stats_by_file("fr");
+    assert_eq!(fr_files.len(), 2);
+    let app = fr_files
+        .iter()
+        .find(|f| f.relative_path == Path::new("app.ftl"))
+        .unwrap();
+    assert_eq!(app.progress.approved, 1);
+    assert_eq!(app.progress.total, 2);
+    let menu = fr_files
+        .iter()
+        .find(|f| f.relative_path == Path::new("menu.ftl"))
+        .unwrap();
+    assert_eq!(menu.progress.translated, 1);
+    assert_eq!(menu.progress.approved, 0);
+
+    assert!(project.stats_by_file("xx").is_empty());
 }
 
 #[test]
