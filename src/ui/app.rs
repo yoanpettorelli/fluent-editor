@@ -985,19 +985,17 @@ impl FluentEditorApp {
         };
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(rel.display().to_string()).strong().size(16.0));
-            ui.label(
-                RichText::new(format!(
-                    "{target} translations of {}",
-                    project.source_locale()
-                ))
-                .weak(),
-            );
+            ui.label(RichText::new(rel.display().to_string()).strong().size(14.0));
             let progress = project.progress(target, Some(rel));
             if progress.total > 0 {
-                ui.add(egui::ProgressBar::new(progress.fraction()).desired_width(150.0));
+                ui.add(
+                    egui::ProgressBar::new(progress.fraction())
+                        .desired_height(5.0)
+                        .desired_width(120.0),
+                );
                 let mut progress_text = format!(
-                    "{}% · {}/{} translated",
+                    "{} · {}% · {}/{} translated",
+                    target,
                     progress.percent(),
                     progress.translated,
                     progress.total
@@ -1008,14 +1006,12 @@ impl FluentEditorApp {
                 if progress.needs_review > 0 {
                     progress_text.push_str(&format!(" · {} needs review", progress.needs_review));
                 }
-                ui.label(progress_text);
+                ui.label(RichText::new(progress_text).weak().size(12.0));
+            } else {
+                ui.label(RichText::new(target.to_string()).weak().size(12.0));
             }
             if project.is_source_locale(target) {
-                ui.label(
-                    RichText::new("(editing the source locale itself)")
-                        .weak()
-                        .italics(),
-                );
+                ui.label(RichText::new("source locale").weak().italics().size(12.0));
             }
         });
 
@@ -1053,11 +1049,12 @@ impl FluentEditorApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "This file does not exist in “{target}” yet. Editing creates it from the source structure."
+                        "No {target} file yet — editing creates it from the source."
                     ))
-                    .color(status_color(MessageStatus::Missing)),
+                    .color(status_color(MessageStatus::Missing))
+                    .size(12.0),
                 );
-                if ui.button("Create file structure").clicked() {
+                if ui.add(egui::Button::new("Create file structure").small()).clicked() {
                     let (rel2, target2) = (rel.clone(), target.clone());
                     match self.project.as_mut().unwrap().sync_file(&target2, &rel2) {
                         Ok(added) => {
@@ -1077,8 +1074,8 @@ impl FluentEditorApp {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.search)
-                    .hint_text("Search messages, comments, translations…")
-                    .desired_width(280.0),
+                    .hint_text("Search…")
+                    .desired_width(220.0),
             );
             for filter in [
                 StatusFilter::All,
@@ -1089,30 +1086,24 @@ impl FluentEditorApp {
                 StatusFilter::NeedsReview,
             ] {
                 let selected = self.filter == filter;
-                let text = RichText::new(filter.label()).strong();
-                let button = if selected {
-                    egui::Button::new(text).fill(ACCENT)
-                } else {
-                    egui::Button::new(text)
-                };
-                if ui.add(button).clicked() {
+                if ui
+                    .selectable_label(selected, RichText::new(filter.label()).size(12.0))
+                    .clicked()
+                {
                     self.filter = filter;
                 }
             }
             ui.label(
-                RichText::new(format!(
-                    "{} of {} messages",
-                    rows.len(),
-                    self.all_rows().len()
-                ))
-                .weak(),
+                RichText::new(format!("{} of {}", rows.len(), self.all_rows().len()))
+                    .weak()
+                    .size(11.0),
             );
         });
     }
 
     fn message_list(&mut self, ui: &mut Ui, rows: Vec<MessageRow>) {
-        ui.label(RichText::new("Messages").strong().size(14.0));
-        ui.separator();
+        ui.label(RichText::new("Messages").weak().size(11.0));
+        ui.add_space(2.0);
         {
             ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -1138,7 +1129,7 @@ impl FluentEditorApp {
                         } else {
                             row.key.id.clone()
                         };
-                        let label = egui::RichText::new(id_text).monospace().strong();
+                        let label = egui::RichText::new(id_text).monospace().size(13.0);
                         let mut clicked = false;
                         // Wrapped: long ids push badges to the next line
                         // instead of painting over them.
@@ -1147,15 +1138,17 @@ impl FluentEditorApp {
                             clicked = response.clicked();
                             translation_status_badge(ui, row.status);
                             if row.extra {
-                                ui.label(RichText::new("not in source").weak().italics());
+                                ui.label(
+                                    RichText::new("not in source").weak().italics().size(11.0),
+                                );
                             }
                             if row.key.is_term() {
-                                ui.label(RichText::new("term").weak());
+                                ui.label(RichText::new("term").weak().size(11.0));
                             }
                         });
                         if !row.preview.is_empty() {
                             ui.add(
-                                Label::new(RichText::new(&row.preview).weak().size(12.0))
+                                Label::new(RichText::new(&row.preview).weak().size(11.0))
                                     .truncate(),
                             );
                         }
@@ -1164,7 +1157,7 @@ impl FluentEditorApp {
                             self.drafts = None;
                             // Note: drafts rebuild next frame via ensure_drafts.
                         }
-                        ui.separator();
+                        ui.add_space(3.0);
                     }
                 });
         }
