@@ -1,11 +1,18 @@
 //! Sidebar: source-locale picker, language list with progress, file list.
+//!
+//! Visual design: quiet section labels, inline badges and thin
+//! progress bars — spacing separates groups instead of ruled lines.
 
 use eframe::egui::{self, ComboBox, RichText, ScrollArea, Ui};
 
 use fluent_editor::catalog::MessageStatus;
 
 use super::app::FluentEditorApp;
-use super::theme::{MUTED_BADGE, status_color, word_badge};
+use super::theme::{ACCENT, MUTED_BADGE, status_color, word_badge};
+
+fn section_label(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).weak().size(11.0));
+}
 
 impl FluentEditorApp {
     pub fn sidebar(&mut self, ui: &mut Ui) {
@@ -24,7 +31,7 @@ impl FluentEditorApp {
                     None => return,
                 };
 
-                ui.heading(RichText::new("Source locale").size(14.0));
+                section_label(ui, "Source locale");
                 let mut chosen_source: Option<String> = None;
                 ComboBox::from_id_salt("source_locale")
                     .selected_text(source.clone())
@@ -41,44 +48,39 @@ impl FluentEditorApp {
                     }
                     self.drafts = None;
                 }
-                ui.label(
-                    RichText::new("Messages are validated and counted against this locale.")
-                        .weak()
-                        .size(12.0),
-                );
                 let saved = self
                     .project
                     .as_ref()
                     .is_some_and(|p| p.has_saved_source_locale());
-                if saved {
-                    ui.label(
-                        RichText::new("Remembered for this project.")
-                            .weak()
-                            .size(12.0),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("Not remembered yet — reopening will suggest again.")
-                            .weak()
-                            .size(12.0),
-                    );
-                    if ui.button("Remember this choice").clicked()
-                        && let Some(project) = self.project.as_mut()
-                    {
-                        let current = project.source_locale().to_string();
-                        match project.set_source_locale(&current) {
-                            Ok(()) => {
-                                self.notice = Some(format!(
-                                    "Source locale “{current}” remembered for this project."
-                                ));
+                if !saved {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("not remembered").weak().size(11.0));
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Remember").color(ACCENT).size(12.0),
+                                )
+                                .frame(false)
+                                .small(),
+                            )
+                            .clicked()
+                            && let Some(project) = self.project.as_mut()
+                        {
+                            let current = project.source_locale().to_string();
+                            match project.set_source_locale(&current) {
+                                Ok(()) => {
+                                    self.notice = Some(format!(
+                                        "Source locale “{current}” remembered for this project."
+                                    ));
+                                }
+                                Err(err) => self.error = Some(err.to_string()),
                             }
-                            Err(err) => self.error = Some(err.to_string()),
                         }
-                    }
+                    });
                 }
-                ui.separator();
 
-                ui.heading(RichText::new("Languages").size(14.0));
+                ui.add_space(14.0);
+                section_label(ui, "Languages");
                 for code in &codes {
                     let is_source = code == &source;
                     let is_target = target.as_deref() == Some(code.as_str());
@@ -87,25 +89,30 @@ impl FluentEditorApp {
                         None => fluent_editor::project::Progress::default(),
                     };
 
-                    if ui
-                        .selectable_label(is_target, RichText::new(code.clone()).strong())
-                        .clicked()
-                    {
-                        self.target_locale = Some(code.clone());
-                        self.drafts = None;
-                    }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(is_target, RichText::new(code.clone()).strong())
+                            .clicked()
+                        {
+                            self.target_locale = Some(code.clone());
+                            self.drafts = None;
+                        }
                         if is_source {
                             word_badge(ui, "source", MUTED_BADGE);
                         }
                         if progress.total > 0 && !is_source {
-                            ui.label(format!("{}%", progress.percent()));
+                            ui.label(
+                                RichText::new(format!("{}%", progress.percent()))
+                                    .weak()
+                                    .size(11.0),
+                            );
                         }
                     });
                     if !is_source && progress.total > 0 {
                         ui.add(
                             egui::ProgressBar::new(progress.fraction())
-                                .desired_width(ui.available_width().min(240.0)),
+                                .desired_height(5.0)
+                                .desired_width(ui.available_width().min(220.0)),
                         );
                         let mut counts =
                             format!("{}/{} translated", progress.translated, progress.total);
@@ -121,21 +128,28 @@ impl FluentEditorApp {
                         if progress.needs_review > 0 {
                             counts.push_str(&format!(" · {} needs review", progress.needs_review));
                         }
-                        ui.label(RichText::new(counts).weak().size(12.0));
+                        ui.label(RichText::new(counts).weak().size(11.0));
                     }
-                    ui.separator();
+                    ui.add_space(2.0);
                 }
-                if ui.button("+ New language…").clicked() {
+                ui.add(
+                    egui::Button::new(RichText::new("+ Language…").color(ACCENT).size(12.0))
+                        .frame(false)
+                        .small(),
+                )
+                .on_hover_text("Create a new language from the source structure")
+                .clicked()
+                .then(|| {
                     self.show_new_language = true;
                     self.new_language_error = None;
-                }
-                ui.separator();
+                });
 
+                ui.add_space(14.0);
                 let files_heading = match &target {
-                    Some(t) => format!("Files ({t})"),
+                    Some(t) => format!("Files — {t}"),
                     None => "Files".to_string(),
                 };
-                ui.heading(RichText::new(files_heading).size(14.0));
+                section_label(ui, &files_heading);
                 let Some(target_code) = target.clone() else {
                     return;
                 };
@@ -159,15 +173,15 @@ impl FluentEditorApp {
                             None => return,
                         };
                     let selected = self.selected_file.as_ref() == Some(rel);
-                    if ui
-                        .selectable_label(selected, rel.display().to_string())
-                        .clicked()
-                    {
-                        self.selected_file = Some(rel.clone());
-                        self.selected_entry = None;
-                        self.drafts = None;
-                    }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(selected, rel.display().to_string())
+                            .clicked()
+                        {
+                            self.selected_file = Some(rel.clone());
+                            self.selected_entry = None;
+                            self.drafts = None;
+                        }
                         if target_missing_file {
                             word_badge(ui, "missing file", status_color(MessageStatus::Missing));
                         } else if file_progress.total > 0 {
@@ -177,7 +191,7 @@ impl FluentEditorApp {
                                     file_progress.translated, file_progress.total
                                 ))
                                 .weak()
-                                .size(12.0),
+                                .size(11.0),
                             );
                         }
                         if target_dirty {
