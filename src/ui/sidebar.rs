@@ -115,6 +115,12 @@ impl FluentEditorApp {
                         if progress.invalid > 0 {
                             counts.push_str(&format!(" · {} invalid", progress.invalid));
                         }
+                        if progress.approved > 0 {
+                            counts.push_str(&format!(" · {} approved", progress.approved));
+                        }
+                        if progress.needs_review > 0 {
+                            counts.push_str(&format!(" · {} needs review", progress.needs_review));
+                        }
                         ui.label(RichText::new(counts).weak().size(12.0));
                     }
                     ui.separator();

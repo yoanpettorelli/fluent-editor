@@ -97,8 +97,10 @@ impl FluentEditorApp {
                 ui.set_width(380.0);
                 ui.label(
                     "A new locale folder is created next to the existing ones, with a \
-                     catalog for every source file. Source text is copied in and marked \
-                     untranslated, ready for you to translate.",
+                     catalog for every source file. Source text is copied in as a \
+                     starting point, but the new language starts completely \
+                     untranslated (0%) — and stays that way after reopening until \
+                     you translate each message.",
                 );
                 ui.add_space(6.0);
                 let response = ui.add(

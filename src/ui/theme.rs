@@ -44,15 +44,6 @@ pub fn severity_color(severity: Severity) -> Color32 {
     }
 }
 
-/// Small colored status word, e.g. "Missing" in amber.
-pub fn status_badge(ui: &mut Ui, status: MessageStatus) {
-    ui.label(
-        RichText::new(status.label())
-            .strong()
-            .color(status_color(status)),
-    );
-}
-
 /// Effective-status badge (Missing / Invalid / Translated / Approved /
 /// Needs Review), always text + color so meaning never depends on color
 /// alone.

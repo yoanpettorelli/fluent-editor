@@ -17,7 +17,7 @@ use fluent_editor::catalog::{
 };
 use fluent_editor::project::Project;
 
-use super::theme::{ACCENT, status_badge, status_color};
+use super::theme::{ACCENT, status_color, translation_status_badge};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusFilter {
@@ -25,6 +25,8 @@ pub enum StatusFilter {
     Missing,
     Invalid,
     Translated,
+    Approved,
+    NeedsReview,
 }
 
 impl StatusFilter {
@@ -34,14 +36,18 @@ impl StatusFilter {
             StatusFilter::Missing => "Missing",
             StatusFilter::Invalid => "Invalid",
             StatusFilter::Translated => "Translated",
+            StatusFilter::Approved => "Approved",
+            StatusFilter::NeedsReview => "Needs Review",
         }
     }
-    fn matches(self, status: MessageStatus) -> bool {
+    fn matches(self, status: fluent_editor::project::TranslationStatus) -> bool {
         match self {
             StatusFilter::All => true,
             StatusFilter::Missing => status.is_missing(),
             StatusFilter::Invalid => status.is_invalid(),
-            StatusFilter::Translated => status.is_complete(),
+            StatusFilter::Translated => status.is_translated(),
+            StatusFilter::Approved => status.is_approved(),
+            StatusFilter::NeedsReview => status.needs_review(),
         }
     }
 }
@@ -88,7 +94,9 @@ pub struct DraftSet {
 #[derive(Clone)]
 pub struct MessageRow {
     pub key: EntryKey,
-    pub status: MessageStatus,
+    /// Effective status incl. approval state (Missing / Invalid /
+    /// Translated / Approved / Needs Review).
+    pub status: fluent_editor::project::TranslationStatus,
     pub extra: bool,
     pub search_text: String,
     pub preview: String,
@@ -427,7 +435,8 @@ impl FluentEditorApp {
         if let Some(source_file) = project.source_file(rel) {
             for entry in source_file.entries() {
                 seen.push(entry.key.clone());
-                let validation = project.validate(target_locale, rel, entry.entry, &entry.key);
+                let validation =
+                    project.translation_status(target_locale, rel, entry.entry, &entry.key);
                 let (target_text, preview) = match project.file_for(target_locale, rel) {
                     Some(target_file) => match target_file.get_entry(&entry.key) {
                         Some(t) => {
@@ -449,7 +458,7 @@ impl FluentEditorApp {
                 }
                 rows.push(MessageRow {
                     key: entry.key.clone(),
-                    status: validation.status,
+                    status: validation,
                     extra: false,
                     search_text: search_text.to_lowercase(),
                     preview,
@@ -469,9 +478,17 @@ impl FluentEditorApp {
                     parts_search_text(entry.entry),
                     entry_comment(entry.entry).unwrap_or_default()
                 );
+                let copied = target_file.copied_parts(&entry.key);
+                let validation = fluent_editor::catalog::validate_entry(
+                    None,
+                    Some(entry.entry),
+                    &copied,
+                    target_locale,
+                    project.is_source_locale(target_locale),
+                );
                 rows.push(MessageRow {
                     key: entry.key.clone(),
-                    status: MessageStatus::Complete,
+                    status: fluent_editor::project::TranslationStatus::from(validation.status),
                     extra: true,
                     search_text: search_text.to_lowercase(),
                     preview: first_nonempty_line(entry.entry),
@@ -965,12 +982,19 @@ impl FluentEditorApp {
             let progress = project.progress(target, Some(rel));
             if progress.total > 0 {
                 ui.add(egui::ProgressBar::new(progress.fraction()).desired_width(150.0));
-                ui.label(format!(
+                let mut progress_text = format!(
                     "{}% · {}/{} translated",
                     progress.percent(),
                     progress.translated,
                     progress.total
-                ));
+                );
+                if progress.approved > 0 {
+                    progress_text.push_str(&format!(" · {} approved", progress.approved));
+                }
+                if progress.needs_review > 0 {
+                    progress_text.push_str(&format!(" · {} needs review", progress.needs_review));
+                }
+                ui.label(progress_text);
             }
             if project.is_source_locale(target) {
                 ui.label(
@@ -1046,6 +1070,8 @@ impl FluentEditorApp {
                 StatusFilter::Missing,
                 StatusFilter::Invalid,
                 StatusFilter::Translated,
+                StatusFilter::Approved,
+                StatusFilter::NeedsReview,
             ] {
                 let selected = self.filter == filter;
                 let text = RichText::new(filter.label()).strong();
@@ -1102,7 +1128,7 @@ impl FluentEditorApp {
                         ui.horizontal(|ui| {
                             let response = ui.selectable_label(selected, label);
                             clicked = response.clicked();
-                            status_badge(ui, row.status);
+                            translation_status_badge(ui, row.status);
                             if row.extra {
                                 ui.label(RichText::new("not in source").weak().italics());
                             }

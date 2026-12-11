@@ -10,7 +10,10 @@ use fluent_editor::catalog::{
 use fluent_editor::project::Project;
 
 use super::app::FluentEditorApp;
-use super::theme::{ACCENT, severity_color, status_badge, status_color, word_badge};
+use super::theme::{
+    ACCENT, severity_color, status_color, translation_status_badge, translation_status_color,
+    word_badge,
+};
 
 fn rows_for_text(text: &str) -> usize {
     text.lines().count().clamp(1, 10)
@@ -22,6 +25,7 @@ struct EditorSnapshot {
     target: Option<AstEntry>,
     copied_parts: Vec<PatternPart>,
     validation: fluent_editor::catalog::EntryValidation,
+    translation_status: fluent_editor::project::TranslationStatus,
     is_source_locale: bool,
     source_locale: String,
     target_locale: String,
@@ -46,12 +50,17 @@ fn snapshot(app: &FluentEditorApp, key: &EntryKey) -> Option<EditorSnapshot> {
             project.is_source_locale(&target_locale),
         ),
     };
+    let translation_status = match &source {
+        Some(source_entry) => project.translation_status(&target_locale, rel, source_entry, key),
+        None => fluent_editor::project::TranslationStatus::from(validation.status),
+    };
     Some(EditorSnapshot {
         key: key.clone(),
         source,
         target,
         copied_parts,
         validation,
+        translation_status,
         is_source_locale: project.is_source_locale(&target_locale),
         source_locale: project.source_locale().to_string(),
         target_locale,
@@ -113,7 +122,7 @@ impl FluentEditorApp {
             if syntax_error.is_some() {
                 word_badge(ui, "Invalid", status_color(MessageStatus::Invalid));
             } else {
-                status_badge(ui, snap.validation.status);
+                translation_status_badge(ui, snap.translation_status);
             }
             if snap.validation.has_warnings() && syntax_error.is_none() {
                 word_badge(ui, "check warnings", status_color(MessageStatus::Missing));
@@ -164,6 +173,100 @@ impl FluentEditorApp {
                 .italics(),
             );
         }
+        self.approval_controls(ui, snap);
+    }
+
+    /// Approval actions for the selected message. Approvals live in
+    /// `.fluent-editor/state.tsv` (never in the catalog) and are saved
+    /// immediately; editing either side afterwards demotes the message
+    /// to Needs Review automatically.
+    fn approval_controls(&mut self, ui: &mut Ui, snap: &EditorSnapshot) {
+        use fluent_editor::project::TranslationStatus;
+        if snap.is_source_locale {
+            return;
+        }
+        let rel = self.selected_file.clone();
+        ui.horizontal_wrapped(|ui| match snap.translation_status {
+            TranslationStatus::Approved => {
+                ui.label(
+                    RichText::new("Approval is current for this exact text.")
+                        .color(translation_status_color(TranslationStatus::Approved)),
+                );
+                if ui.button("Revoke approval").clicked()
+                    && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
+                {
+                    match project.revoke_approval(&snap.target_locale, rel, &snap.key) {
+                        Ok(()) => {
+                            self.notice = Some(format!(
+                                "Revoked approval for {} “{}”.",
+                                snap.target_locale, snap.key
+                            ));
+                        }
+                        Err(err) => self.error = Some(err.to_string()),
+                    }
+                }
+            }
+            TranslationStatus::NeedsReview => {
+                ui.label(
+                    RichText::new(
+                        "Needs review: this translation or its source changed \
+                             since approval.",
+                    )
+                    .color(translation_status_color(TranslationStatus::NeedsReview)),
+                );
+                if ui
+                    .add(egui::Button::new("Approve current text").fill(ACCENT))
+                    .clicked()
+                    && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
+                {
+                    match project.approve(&snap.target_locale, rel, &snap.key) {
+                        Ok(()) => {
+                            self.notice = Some(format!(
+                                "Approved {} translation for {}.",
+                                snap.target_locale, snap.key
+                            ));
+                        }
+                        Err(err) => self.error = Some(err.to_string()),
+                    }
+                }
+            }
+            TranslationStatus::Translated => {
+                if ui
+                    .add(egui::Button::new("Approve translation").fill(ACCENT))
+                    .clicked()
+                    && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
+                {
+                    match project.approve(&snap.target_locale, rel, &snap.key) {
+                        Ok(()) => {
+                            self.notice = Some(format!(
+                                "Approved {} translation for {}.",
+                                snap.target_locale, snap.key
+                            ));
+                        }
+                        Err(err) => self.error = Some(err.to_string()),
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        "Approval records this exact source + translation text; \
+                             later edits will need review again.",
+                    )
+                    .weak()
+                    .size(12.0),
+                );
+            }
+            TranslationStatus::Missing | TranslationStatus::Invalid => {
+                ui.label(
+                    RichText::new(
+                        "Approve becomes available once this message is \
+                             translated and valid.",
+                    )
+                    .weak()
+                    .italics()
+                    .size(12.0),
+                );
+            }
+        });
     }
 
     fn comment_blocks(&self, ui: &mut Ui, snap: &EditorSnapshot) {
