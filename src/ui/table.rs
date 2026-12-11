@@ -191,19 +191,18 @@ impl FluentEditorApp {
         total: usize,
     ) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(rel.display().to_string()).strong().size(16.0));
+            ui.label(RichText::new(rel.display().to_string()).strong().size(14.0));
             ui.label(
-                RichText::new(format!(
-                    "source: {source_code} · choose file in the sidebar"
-                ))
-                .weak(),
+                RichText::new(format!("source: {source_code}"))
+                    .weak()
+                    .size(11.0),
             );
         });
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.table_search)
-                    .hint_text("Search keys, source and translations…")
-                    .desired_width(260.0),
+                    .hint_text("Search keys and text…")
+                    .desired_width(230.0),
             );
             // Status filter.
             let status_label = self
@@ -258,7 +257,11 @@ impl FluentEditorApp {
                     ui.label(RichText::new("(no target languages)").weak());
                 }
             });
-            ui.label(RichText::new(format!("{shown} of {total} messages")).weak());
+            ui.label(
+                RichText::new(format!("{shown} of {total} messages"))
+                    .weak()
+                    .size(11.0),
+            );
         });
         ui.separator();
     }
@@ -275,7 +278,7 @@ impl FluentEditorApp {
                     ui.horizontal(|ui| {
                         ui.scope(|ui| {
                             ui.set_max_width((width - 12.0).max(0.0));
-                            ui.add(Label::new(RichText::new(title).strong().weak()).truncate());
+                            ui.add(Label::new(RichText::new(title).weak().size(11.0)).truncate());
                         });
                         // Drag handle at the column's right edge.
                         let (rect, response) =
@@ -465,7 +468,12 @@ impl FluentEditorApp {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            let edit_response = ui.add_enabled(can_edit, egui::Button::new("Edit").small());
+            let edit_response = ui.add_enabled(
+                can_edit,
+                egui::Button::new(RichText::new("Edit").size(12.0))
+                    .frame(false)
+                    .small(),
+            );
             if edit_response.clicked() {
                 action = CellAction::StartEdit(TableEditRequest {
                     locale: locale.to_string(),
@@ -481,18 +489,40 @@ impl FluentEditorApp {
             }
             match cell.status {
                 TranslationStatus::Translated | TranslationStatus::NeedsReview => {
-                    if ui.add(egui::Button::new("Approve").small()).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Approve").color(ACCENT).size(12.0))
+                                .frame(false)
+                                .small(),
+                        )
+                        .clicked()
+                    {
                         action = CellAction::Approve(locale.to_string(), row.key.clone());
                     }
                 }
                 TranslationStatus::Approved => {
-                    if ui.add(egui::Button::new("Revoke").small()).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Revoke").size(12.0))
+                                .frame(false)
+                                .small(),
+                        )
+                        .clicked()
+                    {
                         action = CellAction::Revoke(locale.to_string(), row.key.clone());
                     }
                 }
                 TranslationStatus::Missing if cell.identical => {
                     if ui
-                        .add(egui::Button::new("Keep source text & approve").small())
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Keep source text & approve")
+                                    .color(ACCENT)
+                                    .size(12.0),
+                            )
+                            .frame(false)
+                            .small(),
+                        )
                         .clicked()
                     {
                         action = CellAction::KeepAndApprove(locale.to_string(), row.key.clone());
