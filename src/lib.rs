@@ -6,6 +6,8 @@
 //! The binary in `src/main.rs` is a thin egui/eframe shell on top of it.
 
 pub mod catalog;
+#[cfg(feature = "github")]
+pub mod github;
 pub mod metadata;
 pub mod project;
 

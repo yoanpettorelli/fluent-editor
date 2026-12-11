@@ -354,6 +354,14 @@ impl SaveReport {
     }
 }
 
+/// One file of the GitHub-sync snapshot: a catalog or approvals
+/// file as read from disk, path relative to the project root.
+#[derive(Clone, Debug)]
+pub struct LocalSyncFile {
+    pub relative_path: PathBuf,
+    pub text: String,
+}
+
 /// One project on disk: source catalogs plus any number of target locales.
 #[derive(Debug)]
 pub struct Project {
@@ -700,6 +708,93 @@ impl Project {
 
     pub fn locales_root(&self) -> &Path {
         &self.locales_root
+    }
+
+    /// Locales container relative to the project root, slash-joined
+    /// (`"locales"`, or `""` for root-level locales and for the
+    /// single-locale-folder layout where the root *is* the locale).
+    pub fn locales_root_rel_to_root(&self) -> String {
+        match self.locales_root.strip_prefix(&self.root) {
+            Ok(rel) => rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/"),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Whether this project is the single-locale-folder layout (the
+    /// opened folder itself is one locale; `locales_root` is then
+    /// its parent, outside `root`).
+    pub fn is_single_locale_project(&self) -> bool {
+        self.locales_root.strip_prefix(&self.root).is_err()
+    }
+
+    /// Ground-truth snapshot of the files GitHub sync may read:
+    /// every catalog (verified against its load-time disk hash,
+    /// like `save_file`) plus sibling approvals files that exist
+    /// on disk. Paths are relative to the project root.
+    pub fn local_sync_files(&self) -> Result<Vec<LocalSyncFile>, ProjectError> {
+        let mut out = Vec::new();
+        let mut paths: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for locale in self.locales.values() {
+            for file in locale.files.values() {
+                paths.push((file.path.clone(), file.path.clone()));
+                let approvals = crate::metadata::approvals_path_for_catalog(&file.path);
+                if approvals.exists() {
+                    paths.push((approvals.clone(), approvals));
+                }
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        for (path, _) in &paths {
+            let rel = path
+                .strip_prefix(&self.root)
+                .map_err(|_| ProjectError::Io {
+                    path: path.clone(),
+                    message: "catalog is outside the project root".to_string(),
+                })?
+                .to_path_buf();
+            let hash_checked = self
+                .locales
+                .values()
+                .flat_map(|l| l.files.values())
+                .find(|f| &f.path == path);
+            if let Some(file) = hash_checked
+                && file.existed_on_disk
+                && let Some(expected) = file.on_disk_hash
+            {
+                let current = fs::read_to_string(path).map_err(|e| io_err(path, &e))?;
+                if hash_text(&current) != expected {
+                    return Err(ProjectError::Conflict(path.clone()));
+                }
+                out.push(LocalSyncFile {
+                    relative_path: rel,
+                    text: current,
+                });
+                continue;
+            }
+            let text = fs::read_to_string(path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    ProjectError::Io {
+                        path: path.clone(),
+                        message: format!("file is not valid UTF-8 ({e})"),
+                    }
+                } else {
+                    io_err(path, &e)
+                }
+            })?;
+            out.push(LocalSyncFile {
+                relative_path: rel,
+                text,
+            });
+        }
+        Ok(out)
     }
 
     pub fn source_locale(&self) -> &str {

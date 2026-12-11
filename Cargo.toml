@@ -34,7 +34,16 @@ fluent-syntax = "0.12"
 rfd = "0.15"
 # Optional screenshot support (docs): FLUENT_EDITOR_SCREENSHOT=<path.png> cargo run --features screenshot -- --project <dir>
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+# GitHub sync (optional): serde only inside src/github/, git blob SHA-1,
+# OS keychain. (HTTP client deps arrive with the transport commit.)
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha1 = { version = "0.10", optional = true }
+keyring = { version = "3", optional = true }
 
 [features]
 default = []
 screenshot = ["eframe/__screenshot", "dep:image"]
+# Optional GitHub sync (docs/GITHUB_INTEGRATION.md): no network code is
+# compiled into default builds.
+github = ["dep:serde", "dep:serde_json", "dep:sha1", "dep:keyring"]
