@@ -1,0 +1,34 @@
+[package]
+name = "fluent-editor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A free, open-source, local-first desktop editor for Mozilla Fluent (.ftl) translation catalogs"
+repository = "https://github.com/fluent-editor/fluent-editor"
+keywords = ["localization", "fluent", "translation", "editor", "l10n"]
+categories = ["development-tools", "gui"]
+rust-version = "1.95"
+readme = "README.md"
+
+[lib]
+name = "fluent_editor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fluent-editor"
+path = "src/main.rs"
+
+[dependencies]
+# GUI: eframe on top of egui, rendered with wgpu (no glow feature).
+eframe = { version = "0.38", default-features = false, features = [
+    "wgpu",
+    "default_fonts",
+    "accesskit",
+    "clipboard",
+    "wayland",
+    "x11",
+] }
+# Fluent (.ftl) parsing / serialization: lowest level of the Fluent system.
+fluent-syntax = "0.12"
+# Native directory picker dialogs.
+rfd = "0.15"
