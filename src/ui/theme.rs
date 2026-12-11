@@ -2,7 +2,7 @@
 //! both light and dark egui themes, and text is always used alongside
 //! color so status never depends on glyphs the default font may lack.
 
-use eframe::egui::{Color32, RichText, Ui};
+use eframe::egui::{Button, Color32, Rect, Response, RichText, Ui, pos2, vec2};
 
 use fluent_editor::catalog::{MessageStatus, Severity};
 use fluent_editor::project::TranslationStatus;
@@ -46,16 +46,44 @@ pub fn severity_color(severity: Severity) -> Color32 {
 
 /// Effective-status badge (Missing / Invalid / Translated / Approved /
 /// Needs Review), always text + color so meaning never depends on color
-/// alone.
+/// alone. Small and quiet so lists stay scannable.
 pub fn translation_status_badge(ui: &mut Ui, status: TranslationStatus) {
     ui.label(
         RichText::new(status.label())
-            .strong()
+            .size(12.0)
             .color(translation_status_color(status)),
     );
 }
 
 /// Colored word label used for all the small badges (Source, Term, …).
 pub fn word_badge(ui: &mut Ui, text: &str, color: Color32) {
-    ui.label(RichText::new(text).strong().color(color));
+    ui.label(RichText::new(text).size(11.0).color(color));
+}
+
+/// Minimal navigation tab: frameless text button, accent-colored with
+/// a 2px underline when active, muted otherwise. Replaces chunky
+/// filled pill buttons in the top bar.
+pub fn nav_tab(ui: &mut Ui, label: &str, selected: bool) -> Response {
+    let color = if selected {
+        ACCENT
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let mut text = RichText::new(label).color(color);
+    if selected {
+        text = text.strong();
+    }
+    let response = ui.add(Button::new(text).frame(false).small());
+    if selected {
+        let rect = response.rect;
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                pos2(rect.left(), rect.bottom() - 2.0),
+                vec2(rect.width(), 2.0),
+            ),
+            1.0,
+            ACCENT,
+        );
+    }
+    response
 }

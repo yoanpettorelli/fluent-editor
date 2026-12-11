@@ -17,7 +17,7 @@ use fluent_editor::catalog::{
 };
 use fluent_editor::project::Project;
 
-use super::theme::{ACCENT, status_color, translation_status_badge};
+use super::theme::{ACCENT, nav_tab, status_color, translation_status_badge};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusFilter {
@@ -166,9 +166,13 @@ impl FluentEditorApp {
         // Follow the system light/dark preference (egui default), with a
         // slightly airier spacing and the app accent as the selection color.
         cc.egui_ctx.all_styles_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-            style.visuals.selection.bg_fill = ACCENT;
-            style.visuals.selection.stroke.color = Color32::WHITE;
+            // Quiet, compact desktop chrome: tighter spacing and button
+            // padding, softer (translucent) selection instead of a
+            // solid accent block.
+            style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            style.spacing.button_padding = egui::vec2(7.0, 3.0);
+            style.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(36, 113, 214, 80);
+            style.visuals.selection.stroke.color = ACCENT;
         });
 
         let mut app = Self {
@@ -783,13 +787,12 @@ impl FluentEditorApp {
         // which overlapped at narrow widths.
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Fluent Editor").strong().size(17.0));
-                ui.separator();
-                if ui.button("Open project…").clicked() {
+                ui.label(RichText::new("Fluent Editor").strong().size(14.0));
+                if ui.add(egui::Button::new("Open project…").small()).clicked() {
                     self.open_project_flow();
                 }
                 if self.project.is_some() {
-                    if ui.button("Reload").clicked() {
+                    if ui.add(egui::Button::new("Reload").small()).clicked() {
                         self.reload();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -803,19 +806,20 @@ impl FluentEditorApp {
                         } else {
                             "Saved".to_string()
                         };
-                        let save_button =
-                            egui::Button::new(save_text).fill(if dirty > 0 || metadata_dirty {
+                        let save_button = egui::Button::new(save_text).small().fill(
+                            if dirty > 0 || metadata_dirty {
                                 ACCENT
                             } else {
                                 ui.visuals().widgets.inactive.bg_fill
-                            });
+                            },
+                        );
                         if ui
                             .add_enabled(dirty > 0 || metadata_dirty, save_button)
                             .clicked()
                         {
                             self.save();
                         }
-                        if ui.button("New language…").clicked() {
+                        if ui.add(egui::Button::new("New language…").small()).clicked() {
                             self.show_new_language = true;
                             self.new_language_error = None;
                         }
@@ -836,36 +840,35 @@ impl FluentEditorApp {
                 let source = project.source_locale().to_string();
                 let saved = project.has_saved_source_locale();
                 ui.horizontal(|ui| {
-                    // View tabs first (fixed width), then the truncating
-                    // path in whatever remains, then the source label.
+                    // Frameless navigation tabs first (fixed width), then
+                    // the truncating path in whatever remains.
                     for view in [View::Detail, View::Table, View::Dashboard] {
-                        let selected = self.view == view;
-                        let button = if selected {
-                            egui::Button::new(RichText::new(view.label()).strong()).fill(ACCENT)
-                        } else {
-                            egui::Button::new(view.label())
-                        };
-                        if ui.add(button).clicked() {
+                        if nav_tab(ui, view.label(), self.view == view).clicked() {
                             self.view = view;
                         }
                     }
                     ui.separator();
                     let available = ui.available_width();
-                    // Reserve room for the trailing source label first so
-                    // the (truncated) path can never run underneath it.
-                    let reserve = (220.0_f32).min(available * 0.4);
+                    // Reserve room for the trailing source note (shown
+                    // only when unsaved) so the truncated path can
+                    // never run underneath it.
+                    let reserve = if saved {
+                        0.0
+                    } else {
+                        (170.0_f32).min(available * 0.4)
+                    };
                     let path_width = (available - reserve).max(0.0);
                     ui.scope(|ui| {
                         ui.set_max_width(path_width);
-                        ui.add(Label::new(RichText::new(root).weak()).truncate());
+                        ui.add(Label::new(RichText::new(root).weak().size(12.0)).truncate());
                     });
-                    ui.label(
-                        RichText::new(format!(
-                            "Source: {source}{}",
-                            if saved { "" } else { " (not remembered yet)" }
-                        ))
-                        .weak(),
-                    );
+                    if !saved {
+                        ui.label(
+                            RichText::new(format!("source {source} not remembered"))
+                                .weak()
+                                .size(11.0),
+                        );
+                    }
                 });
             }
         });
