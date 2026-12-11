@@ -169,7 +169,7 @@ impl FluentEditorApp {
 
     fn message_list_card(&mut self, ui: &mut Ui, rows: &[MessageRow]) {
         let width = ui.available_width();
-        // Header: file name + counts, then per-file progress.
+        // Header: file name + counts (progress lives in Overview).
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             if let Some(rel) = &self.selected_file {
@@ -185,29 +185,6 @@ impl FluentEditorApp {
         if let (Some(project), Some(rel), Some(target)) =
             (&self.project, &self.selected_file, &self.target_locale)
         {
-            let progress = project.progress(target, Some(rel));
-            if progress.total > 0 {
-                let mut progress_text = format!(
-                    "{target} · {}% · {}/{} translated",
-                    progress.percent(),
-                    progress.translated,
-                    progress.total
-                );
-                if progress.approved > 0 {
-                    progress_text.push_str(&format!(" · {} approved", progress.approved));
-                }
-                if progress.needs_review > 0 {
-                    progress_text.push_str(&format!(" · {} needs review", progress.needs_review));
-                }
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.add(
-                        Label::new(text(progress_text, 11.0, MUTED))
-                            .truncate()
-                            .sense(Sense::hover()),
-                    );
-                });
-            }
             // Per-file parse diagnostics, if any.
             let mut diagnostic_lines: Vec<String> = Vec::new();
             if let Some(source_file) = project.source_file(rel) {

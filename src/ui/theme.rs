@@ -3,9 +3,9 @@
 //! flat — no shadows or gradients, one 8px corner radius, 1px borders.
 
 use eframe::egui::{
-    Align, Align2, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily,
-    FontId, Frame, Label, Margin, Painter, Rect, Response, RichText, Sense, Stroke, StrokeKind,
-    TextStyle, Theme, Ui, UiBuilder, Visuals, pos2, vec2,
+    Align2, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    Frame, Margin, Painter, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextStyle, Theme,
+    Ui, Visuals, pos2, vec2,
 };
 
 use fluent_editor::catalog::{MessageStatus, Severity};
@@ -248,36 +248,6 @@ pub fn bar(ui: &mut Ui, width: f32, height: f32, fraction: f32, fill: Color32) -
         ui.painter().rect_filled(fill_rect, radius, fill);
     }
     response
-}
-
-/// Mini labeled bar: "Translated ▬▬▬ 100%" (sidebar + table header).
-/// Sized from the entry width so label + bar + percentage (and the
-/// spacing between them) never overflow the available row width.
-/// The row is exactly 14px tall (a plain `ui.horizontal` row would
-/// take the full 36px interact height).
-pub fn mini_bar(ui: &mut Ui, label: &str, fraction: f32, color: Color32) {
-    let fraction = fraction.clamp(0.0, 1.0);
-    let spacing = ui.spacing().item_spacing.x;
-    let total = ui.available_width();
-    let bar_width = (total - 62.0 - 32.0 - 2.0 * spacing).max(0.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(total, 14.0), Sense::hover());
-    let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
-    child.horizontal(|ui| {
-        ui.add_sized(
-            [62.0, 14.0],
-            Label::new(text(label, 11.0, MUTED)).halign(Align::Min),
-        );
-        bar(ui, bar_width, 4.0, fraction, color);
-        ui.add_sized(
-            [32.0, 14.0],
-            Label::new(text(
-                format!("{}%", (fraction * 100.0).round() as i32),
-                11.0,
-                MUTED,
-            ))
-            .halign(Align::Max),
-        );
-    });
 }
 
 /// Truncate `text` with an ellipsis so it fits `max_width` in `font`

@@ -21,19 +21,19 @@ use eframe::egui::{
 
 use fluent_editor::catalog::EntryKey;
 use fluent_editor::project::{
-    Progress, TableCell, TableRow, TableSort, TranslationStatus, filter_table_rows, sort_table_rows,
+    TableCell, TableRow, TableSort, TranslationStatus, filter_table_rows, sort_table_rows,
 };
 
 use super::app::FluentEditorApp;
 use super::layout::allocate_column_widths;
 use super::theme::{
     ACCENT, APPROVED, BG, BORDER, INK, MISSING, MUTED, REVIEW, chip, locale_name, measure,
-    mini_bar, mono_semi, paint_card, semi, semibold_family, text, translation_status_color,
+    mono_semi, paint_card, semi, semibold_family, text, translation_status_color,
 };
 
 const KEY_COLUMN: &str = "__key";
 const SOURCE_COLUMN: &str = "__source";
-const HEADER_HEIGHT: f32 = 72.0;
+const HEADER_HEIGHT: f32 = 48.0;
 const ROW_HEIGHT: f32 = 56.0;
 const EDITING_ROW_HEIGHT: f32 = 136.0;
 
@@ -96,67 +96,48 @@ struct ToolbarData<'a> {
 struct HeaderData<'a> {
     col_ids: &'a [String],
     widths: &'a [f32],
-    visible: &'a [String],
-    header_progress: &'a [Progress],
     source_code: &'a str,
-}
-
-fn fraction(numerator: usize, total: usize) -> f32 {
-    if total == 0 {
-        0.0
-    } else {
-        numerator as f32 / total as f32
-    }
 }
 
 impl FluentEditorApp {
     pub fn table_view(&mut self, ui: &mut Ui) {
         // Owned snapshot — rendering below mutates app/project state.
-        let (all_codes, source_code, all_files, rows_all, scope_files, header_progress) =
-            match &self.project {
-                Some(project) => {
-                    let all_files = project.all_relative_files();
-                    // Sanitize a stale file filter (e.g. after reload).
-                    let file_filter = self
-                        .table_file_filter
-                        .clone()
-                        .filter(|rel| all_files.contains(rel));
-                    if self.table_file_filter != file_filter {
-                        self.table_file_filter = file_filter.clone();
-                    }
-                    let scope_files: Vec<PathBuf> = match &file_filter {
-                        Some(rel) => vec![rel.clone()],
-                        None => all_files.clone(),
-                    };
-                    let visible: Vec<String> = project
-                        .locale_codes()
-                        .iter()
-                        .filter(|c| **c != project.source_locale())
-                        .filter(|c| !self.table_hidden_locales.contains(*c))
-                        .cloned()
-                        .collect();
-                    let rows_all: Vec<TableRow> = scope_files
-                        .iter()
-                        .flat_map(|rel| project.table_rows(rel, &visible))
-                        .collect();
-                    let header_progress: Vec<Progress> = visible
-                        .iter()
-                        .map(|code| match &file_filter {
-                            Some(rel) => project.progress(code, Some(rel)),
-                            None => project.progress(code, None),
-                        })
-                        .collect();
-                    (
-                        project.locale_codes(),
-                        project.source_locale().to_string(),
-                        all_files,
-                        rows_all,
-                        scope_files,
-                        header_progress,
-                    )
+        let (all_codes, source_code, all_files, rows_all, scope_files) = match &self.project {
+            Some(project) => {
+                let all_files = project.all_relative_files();
+                // Sanitize a stale file filter (e.g. after reload).
+                let file_filter = self
+                    .table_file_filter
+                    .clone()
+                    .filter(|rel| all_files.contains(rel));
+                if self.table_file_filter != file_filter {
+                    self.table_file_filter = file_filter.clone();
                 }
-                None => return,
-            };
+                let scope_files: Vec<PathBuf> = match &file_filter {
+                    Some(rel) => vec![rel.clone()],
+                    None => all_files.clone(),
+                };
+                let visible: Vec<String> = project
+                    .locale_codes()
+                    .iter()
+                    .filter(|c| **c != project.source_locale())
+                    .filter(|c| !self.table_hidden_locales.contains(*c))
+                    .cloned()
+                    .collect();
+                let rows_all: Vec<TableRow> = scope_files
+                    .iter()
+                    .flat_map(|rel| project.table_rows(rel, &visible))
+                    .collect();
+                (
+                    project.locale_codes(),
+                    project.source_locale().to_string(),
+                    all_files,
+                    rows_all,
+                    scope_files,
+                )
+            }
+            None => return,
+        };
         let target_codes: Vec<String> = all_codes
             .iter()
             .filter(|c| **c != source_code)
@@ -237,8 +218,6 @@ impl FluentEditorApp {
             &HeaderData {
                 col_ids: &col_ids,
                 widths: &widths,
-                visible: &visible,
-                header_progress: &header_progress,
                 source_code: &source_code,
             },
         );
@@ -449,8 +428,6 @@ impl FluentEditorApp {
         let HeaderData {
             col_ids,
             widths,
-            visible,
-            header_progress,
             source_code,
         } = *data;
         ui.horizontal(|ui| {
@@ -478,25 +455,8 @@ impl FluentEditorApp {
                         });
                     }
                     locale => {
-                        if let Some(pos) = visible.iter().position(|c| c == locale) {
-                            let progress = header_progress.get(pos).copied().unwrap_or_default();
-                            cell_ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(semi(locale_name(locale), 14.0, INK));
-                                mini_bar(
-                                    ui,
-                                    "Translated",
-                                    fraction(progress.translated, progress.total),
-                                    ACCENT,
-                                );
-                                mini_bar(
-                                    ui,
-                                    "Approved",
-                                    fraction(progress.approved, progress.total),
-                                    APPROVED,
-                                );
-                            });
-                        }
+                        // Progress statistics live in the Overview only.
+                        cell_ui.label(semi(locale_name(locale), 14.0, INK));
                     }
                 }
                 // Column resize drag handle at the right edge.

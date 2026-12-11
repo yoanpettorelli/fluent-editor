@@ -1,5 +1,7 @@
 //! Sidebar: app title, view navigation, and the project actions
-//! (open / reload / save) that used to live in a top bar. The middle
+//! (open / reload / save) that used to live in a top bar. It contains
+//! only navigation, language selection, and file selection — no
+//! progress statistics (those live exclusively in the Overview). The middle
 //! sections are contextual to the active view, so each control has
 //! one logical location: LANGUAGES (working-language selection,
 //! source picker, + Language) shows in Overview and Editor — the
@@ -11,26 +13,17 @@
 use eframe::egui::{self, Align2, ComboBox, CornerRadius, FontId, ScrollArea, Sense, Ui};
 
 use fluent_editor::catalog::MessageStatus;
-use fluent_editor::project::Progress;
 
 use super::app::{FluentEditorApp, View};
 use super::theme::{
-    ACCENT, ACCENT_SOFT, INK, MISSING, MUTED, ellipsize, locale_name, mini_bar, nav_item,
-    section_title, semi, status_color, text,
+    ACCENT, ACCENT_SOFT, INK, MISSING, MUTED, ellipsize, locale_name, nav_item, section_title,
+    semi, status_color, text,
 };
 
 /// Estimated height of the fixed actions block at the bottom of the
 /// sidebar (path label + two button rows + spacing); the files list
 /// scrolls in whatever space remains above it.
 const ACTIONS_HEIGHT: f32 = 134.0;
-
-fn fraction(numerator: usize, total: usize) -> f32 {
-    if total == 0 {
-        0.0
-    } else {
-        numerator as f32 / total as f32
-    }
-}
 
 impl FluentEditorApp {
     pub fn sidebar(&mut self, ui: &mut Ui) {
@@ -62,26 +55,8 @@ impl FluentEditorApp {
             for code in &codes {
                 let is_source = *code == source;
                 let is_target = target.as_deref() == Some(code.as_str());
-                let progress = self
-                    .project
-                    .as_ref()
-                    .map_or_else(Progress::default, |p| p.progress(code, None));
                 self.language_row(ui, content_width, code, is_source, is_target);
-                if !is_source {
-                    mini_bar(
-                        ui,
-                        "Translated",
-                        fraction(progress.translated, progress.total),
-                        ACCENT,
-                    );
-                    mini_bar(
-                        ui,
-                        "Approved",
-                        fraction(progress.approved, progress.total),
-                        super::theme::APPROVED,
-                    );
-                }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
             }
 
             // Source-locale picker (compact combo, same behavior as before).
