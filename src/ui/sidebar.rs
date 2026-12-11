@@ -46,6 +46,36 @@ impl FluentEditorApp {
                         .weak()
                         .size(12.0),
                 );
+                let saved = self
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.has_saved_source_locale());
+                if saved {
+                    ui.label(
+                        RichText::new("Remembered for this project.")
+                            .weak()
+                            .size(12.0),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Not remembered yet — reopening will suggest again.")
+                            .weak()
+                            .size(12.0),
+                    );
+                    if ui.button("Remember this choice").clicked()
+                        && let Some(project) = self.project.as_mut()
+                    {
+                        let current = project.source_locale().to_string();
+                        match project.set_source_locale(&current) {
+                            Ok(()) => {
+                                self.notice = Some(format!(
+                                    "Source locale “{current}” remembered for this project."
+                                ));
+                            }
+                            Err(err) => self.error = Some(err.to_string()),
+                        }
+                    }
+                }
                 ui.separator();
 
                 ui.heading(RichText::new("Languages").size(14.0));

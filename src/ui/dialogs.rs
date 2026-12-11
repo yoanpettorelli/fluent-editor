@@ -9,6 +9,78 @@ use super::theme::{ACCENT, status_color};
 use fluent_editor::catalog::MessageStatus;
 
 impl FluentEditorApp {
+    /// First-open source-locale chooser: shown once per project (until a
+    /// choice is remembered in `.fluent-editor/project.meta`), with the
+    /// heuristic suggestion preselected.
+    pub fn source_picker_dialog(&mut self, ctx: &Context) {
+        if !self.show_source_picker {
+            return;
+        }
+        let Some(project) = &self.project else {
+            self.show_source_picker = false;
+            return;
+        };
+        let codes = project.locale_codes();
+        let suggested = project.source_locale().to_string();
+        let mut open = true;
+        let mut confirm = false;
+        let mut dismiss = false;
+        egui::Window::new("Choose the source locale")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(
+                    "Which locale holds the source catalogs that all other \
+                     languages are translated from? This is remembered for \
+                     this project, so you won't be asked again.",
+                );
+                ui.add_space(6.0);
+                for code in &codes {
+                    let selected = self.source_picker_choice.as_deref() == Some(code.as_str());
+                    ui.horizontal(|ui| {
+                        let marker = if selected { "●" } else { "○" };
+                        let label = RichText::new(format!("{marker} {code}")).strong();
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.source_picker_choice = Some(code.clone());
+                        }
+                        if *code == suggested {
+                            ui.label(RichText::new("(suggested)").weak().italics());
+                        }
+                    });
+                }
+                if let Some(error) = &self.source_picker_error {
+                    ui.label(
+                        RichText::new(error)
+                            .color(status_color(MessageStatus::Invalid))
+                            .size(12.0),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.source_picker_choice.is_some(),
+                            egui::Button::new("Use as source and remember").fill(ACCENT),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Not now").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        if confirm {
+            self.confirm_source_picker();
+        } else if dismiss || !open {
+            self.dismiss_source_picker();
+        }
+    }
+
     pub fn new_language_dialog(&mut self, ctx: &Context) {
         if !self.show_new_language {
             return;

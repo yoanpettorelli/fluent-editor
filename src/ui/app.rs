@@ -5,6 +5,7 @@
 //! shared state, actions (open/save/reload/new language), the message
 //! list model and the overall panel layout.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
@@ -72,6 +73,16 @@ pub struct MessageRow {
     pub preview: String,
 }
 
+/// Should the first-open source-locale picker be shown for this
+/// project? Only when no preference was ever remembered, there is an
+/// actual choice to make, and the user hasn't dismissed the prompt for
+/// this project root earlier in the session.
+pub fn needs_source_prompt(project: &Project, dismissed: &HashSet<PathBuf>) -> bool {
+    !project.has_saved_source_locale()
+        && project.locale_codes().len() > 1
+        && !dismissed.contains(project.root())
+}
+
 pub struct FluentEditorApp {
     pub project: Option<Project>,
     pub notice: Option<String>,
@@ -82,6 +93,13 @@ pub struct FluentEditorApp {
     pub search: String,
     pub filter: StatusFilter,
     pub drafts: Option<DraftSet>,
+    // First-open source-locale picker.
+    pub show_source_picker: bool,
+    pub source_picker_choice: Option<String>,
+    pub source_picker_error: Option<String>,
+    /// Project roots whose source prompt was dismissed this session
+    /// ("Not now"), so reloads don't nag repeatedly.
+    pub dismissed_source_prompts: HashSet<PathBuf>,
     // Dialogs.
     pub show_new_language: bool,
     pub new_language_input: String,
@@ -117,6 +135,10 @@ impl FluentEditorApp {
             search: String::new(),
             filter: StatusFilter::All,
             drafts: None,
+            show_source_picker: false,
+            source_picker_choice: None,
+            source_picker_error: None,
+            dismissed_source_prompts: HashSet::new(),
             show_new_language: false,
             new_language_input: String::new(),
             new_language_error: None,
@@ -160,9 +182,21 @@ impl FluentEditorApp {
 
     pub fn open_path(&mut self, path: &Path) {
         match Project::open(path) {
-            Ok(project) => {
+            Ok(mut project) => {
                 self.reset_selection_for_project(&project);
                 let root = project.root().to_path_buf();
+                // Single-locale projects have nothing to choose: remember
+                // that sole locale immediately instead of prompting.
+                if project.locale_codes().len() == 1 && !project.has_saved_source_locale() {
+                    let only = project.source_locale().to_string();
+                    let _ = project.set_source_locale(&only);
+                }
+                let prompt = needs_source_prompt(&project, &self.dismissed_source_prompts);
+                if prompt {
+                    self.source_picker_choice = Some(project.source_locale().to_string());
+                    self.source_picker_error = None;
+                }
+                self.show_source_picker = prompt;
                 self.project = Some(project);
                 self.pending_open = None;
                 self.error = None;
@@ -171,6 +205,54 @@ impl FluentEditorApp {
             Err(err) => {
                 self.error = Some(err.to_string());
                 self.notice = None;
+            }
+        }
+    }
+
+    /// Dismiss the first-open source picker without remembering a choice
+    /// (the heuristic suggestion stays in effect for this session).
+    pub fn dismiss_source_picker(&mut self) {
+        self.show_source_picker = false;
+        self.source_picker_error = None;
+        if let Some(project) = &self.project {
+            self.dismissed_source_prompts
+                .insert(project.root().to_path_buf());
+        }
+    }
+
+    /// Confirm the picker's choice: persists it per project (so later
+    /// opens never ask again) and re-derives the editor against it.
+    pub fn confirm_source_picker(&mut self) {
+        let Some(choice) = self.source_picker_choice.clone() else {
+            self.dismiss_source_picker();
+            return;
+        };
+        let Some(project) = self.project.as_mut() else {
+            self.show_source_picker = false;
+            return;
+        };
+        match project.set_source_locale(&choice) {
+            Ok(()) => {
+                self.show_source_picker = false;
+                self.source_picker_error = None;
+                self.drafts = None;
+                // If the editing target was the newly chosen source,
+                // move to the first real target locale if one exists.
+                let target_was_choice = self.target_locale.as_deref() == Some(choice.as_str());
+                if target_was_choice && let Some(project) = self.project.as_ref() {
+                    let source = project.source_locale().to_string();
+                    self.target_locale = project
+                        .locale_codes()
+                        .into_iter()
+                        .find(|c| c != &source)
+                        .or_else(|| project.locale_codes().into_iter().next());
+                }
+                self.notice = Some(format!(
+                    "Source locale “{choice}” remembered for this project."
+                ));
+            }
+            Err(err) => {
+                self.source_picker_error = Some(err.to_string());
             }
         }
     }
@@ -249,6 +331,8 @@ impl FluentEditorApp {
                 report.saved.len(),
                 if report.saved.len() == 1 { "" } else { "s" }
             ));
+        } else if report.metadata_saved {
+            self.notice = Some("Saved project metadata.".to_string());
         }
         if !report.problems.is_empty() {
             let lines: Vec<String> = report
@@ -595,57 +679,89 @@ impl eframe::App for FluentEditorApp {
 
         self.new_language_dialog(ui.ctx());
         self.confirm_dialogs(ui.ctx());
+        self.source_picker_dialog(ui.ctx());
     }
 }
 
 impl FluentEditorApp {
     fn top_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Fluent Editor").strong().size(17.0));
-            ui.separator();
-            if self.project.is_none() {
+        // Two rows: actions on the first, context (root path / hint) on
+        // the second. The previous single row mixed a truncating path
+        // label and right-aligned buttons in one horizontal layout,
+        // which overlapped at narrow widths.
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Fluent Editor").strong().size(17.0));
+                ui.separator();
                 if ui.button("Open project…").clicked() {
                     self.open_project_flow();
                 }
-                ui.label(
-                    RichText::new("Open a folder containing locale directories (e.g. en-US/, fr/)")
-                        .weak(),
-                );
-                return;
-            }
-
-            let root = self
-                .project
-                .as_ref()
-                .map(|p| p.root().display().to_string())
-                .unwrap_or_default();
-            ui.add(Label::new(RichText::new(root).weak()).truncate());
-            if ui.button("Open project…").clicked() {
-                self.open_project_flow();
-            }
-            if ui.button("Reload").clicked() {
-                self.reload();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dirty = self.dirty_count();
-                let save_text = if dirty > 0 {
-                    format!("Save all ({dirty})")
-                } else {
-                    "Saved".to_string()
-                };
-                let save_button = egui::Button::new(save_text).fill(if dirty > 0 {
-                    ACCENT
-                } else {
-                    ui.visuals().widgets.inactive.bg_fill
-                });
-                if ui.add_enabled(dirty > 0, save_button).clicked() {
-                    self.save();
-                }
-                if ui.button("New language…").clicked() {
-                    self.show_new_language = true;
-                    self.new_language_error = None;
+                if self.project.is_some() {
+                    if ui.button("Reload").clicked() {
+                        self.reload();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let dirty = self.dirty_count();
+                        let metadata_dirty =
+                            self.project.as_ref().is_some_and(|p| p.metadata_dirty());
+                        let save_text = if dirty > 0 {
+                            format!("Save all ({dirty})")
+                        } else if metadata_dirty {
+                            "Save metadata".to_string()
+                        } else {
+                            "Saved".to_string()
+                        };
+                        let save_button =
+                            egui::Button::new(save_text).fill(if dirty > 0 || metadata_dirty {
+                                ACCENT
+                            } else {
+                                ui.visuals().widgets.inactive.bg_fill
+                            });
+                        if ui
+                            .add_enabled(dirty > 0 || metadata_dirty, save_button)
+                            .clicked()
+                        {
+                            self.save();
+                        }
+                        if ui.button("New language…").clicked() {
+                            self.show_new_language = true;
+                            self.new_language_error = None;
+                        }
+                    });
                 }
             });
+            if self.project.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Open a folder containing locale directories (e.g. en-US/, fr/)",
+                        )
+                        .weak(),
+                    );
+                });
+            } else if let Some(project) = &self.project {
+                let root = project.root().display().to_string();
+                let source = project.source_locale().to_string();
+                let saved = project.has_saved_source_locale();
+                ui.horizontal(|ui| {
+                    let available = ui.available_width();
+                    // Reserve room for the trailing source label first so
+                    // the (truncated) path can never run underneath it.
+                    let reserve = (220.0_f32).min(available * 0.4);
+                    let path_width = (available - reserve).max(0.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(path_width);
+                        ui.add(Label::new(RichText::new(root).weak()).truncate());
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Source: {source}{}",
+                            if saved { "" } else { " (not remembered yet)" }
+                        ))
+                        .weak(),
+                    );
+                });
+            }
         });
     }
 
@@ -920,5 +1036,52 @@ impl FluentEditorApp {
                     }
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_project(name: &str, locales: &[&str]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "fluent-editor-ui-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for code in locales {
+            let dir = root.join("locales").join(code);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("app.ftl"), "hello = Hello\n").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn source_prompt_only_for_unsaved_multi_locale_projects() {
+        let root = temp_project("prompt", &["en-US", "fr"]);
+        let mut project = Project::open(&root).unwrap();
+        let none_dismissed = HashSet::new();
+        assert!(needs_source_prompt(&project, &none_dismissed));
+
+        // Dismissed this session -> no re-prompt (e.g. on reload).
+        let mut dismissed = HashSet::new();
+        dismissed.insert(root.clone());
+        assert!(!needs_source_prompt(&project, &dismissed));
+
+        // Once remembered, never prompt again.
+        project.set_source_locale("fr").unwrap();
+        assert!(!needs_source_prompt(&project, &none_dismissed));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_prompt_skips_single_locale_projects() {
+        let root = temp_project("single", &["en-US"]);
+        let project = Project::open(&root).unwrap();
+        assert!(!needs_source_prompt(&project, &HashSet::new()));
+        let _ = fs::remove_dir_all(&root);
     }
 }
