@@ -4,8 +4,8 @@
 
 use eframe::egui::{
     Align, Align2, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Label, Painter, ProgressBar, Response, RichText, Sense, Stroke, TextStyle, Theme, Ui, Visuals,
-    pos2, vec2,
+    Frame, Label, Margin, Painter, Rect, Response, RichText, Sense, Stroke, TextStyle, Theme, Ui,
+    Visuals, pos2, vec2,
 };
 
 use fluent_editor::catalog::{MessageStatus, Severity};
@@ -225,6 +225,24 @@ pub fn section_title(ui: &mut Ui, title: &str) {
     ui.label(semi(title, 11.0, MUTED));
 }
 
+/// Flat progress bar with a BORDER-colored track (egui's
+/// `ProgressBar` paints its track with `extreme_bg_color`, which is
+/// white in this theme and would vanish on white cards).
+pub fn bar(ui: &mut Ui, width: f32, height: f32, fraction: f32, fill: Color32) -> Response {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let radius = CornerRadius::same((height * 0.5).round() as u8);
+    ui.painter().rect_filled(rect, radius, BORDER);
+    if fraction > 0.0 {
+        let fill_rect = Rect {
+            max: pos2(rect.left() + width * fraction, rect.bottom()),
+            ..rect
+        };
+        ui.painter().rect_filled(fill_rect, radius, fill);
+    }
+    response
+}
+
 /// Mini labeled bar: "Translated ▬▬▬ 100%" (sidebar + table header).
 /// Sized from the entry width so label + bar + percentage (and the
 /// spacing between them) never overflow the available row width.
@@ -238,13 +256,7 @@ pub fn mini_bar(ui: &mut Ui, label: &str, fraction: f32, color: Color32) {
             [62.0, 14.0],
             Label::new(text(label, 11.0, MUTED)).halign(Align::Min),
         );
-        ui.add(
-            ProgressBar::new(fraction)
-                .desired_height(4.0)
-                .desired_width(bar_width)
-                .fill(color)
-                .corner_radius(2),
-        );
+        bar(ui, bar_width, 4.0, fraction, color);
         ui.add_sized(
             [32.0, 14.0],
             Label::new(text(
@@ -332,6 +344,16 @@ pub fn locale_name(code: &str) -> String {
         _ => return code.to_owned(),
     };
     name.to_owned()
+}
+
+/// White card with a 1px border and the single 8px radius, used for
+/// tiles, the files list, the editor panes and the table.
+pub fn card(margin: i8) -> Frame {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(margin))
 }
 
 pub fn status_color(status: MessageStatus) -> Color32 {
