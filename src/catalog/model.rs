@@ -288,7 +288,7 @@ pub fn serialize_entry(entry: &AstEntry, include_comment: bool) -> Vec<String> {
 }
 
 /// One `.ftl` file: parsed AST + original text + edit tracking.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CatalogFile {
     /// Path relative to the locale directory, e.g. `browser/app.ftl`.
     pub relative_path: PathBuf,
@@ -479,12 +479,15 @@ impl CatalogFile {
 
     /// Insert a clone of `source_entry` (patterns + comment) at the position
     /// matching its order in the source file. Returns the key.
-    fn insert_cloned(&mut self, source: &CatalogFile, source_entry: &AstEntry) -> Option<EntryKey> {
+    fn insert_cloned(
+        &mut self,
+        source_order: &[EntryKey],
+        source_entry: &AstEntry,
+    ) -> Option<EntryKey> {
         let key = entry_key(source_entry)?;
         if self.get_entry(&key).is_some() {
             return Some(key);
         }
-        let source_order: Vec<EntryKey> = source.entry_keys();
         let source_pos = source_order.iter().position(|k| *k == key)?;
         // Insert before the first existing entry that follows in source order.
         let mut insert_at = self.resource.body.len();
@@ -516,24 +519,36 @@ impl CatalogFile {
         key: &EntryKey,
         part_texts: &[(PatternPart, String)],
     ) -> Result<(), String> {
+        let (source_entry, source_order) = match source {
+            Some(source) => (source.get_entry(key).cloned(), source.entry_keys()),
+            None => (None, Vec::new()),
+        };
+        self.apply_pattern_texts_from(source_entry.as_ref(), &source_order, key, part_texts)
+    }
+
+    /// Like [`Self::apply_pattern_texts`] but takes the source entry and
+    /// source key order directly, so project code can edit a target file
+    /// while borrowing the source file independently.
+    pub fn apply_pattern_texts_from(
+        &mut self,
+        source_entry: Option<&AstEntry>,
+        source_order: &[EntryKey],
+        key: &EntryKey,
+        part_texts: &[(PatternPart, String)],
+    ) -> Result<(), String> {
         let mut parsed: Vec<(PatternPart, AstPattern)> = Vec::with_capacity(part_texts.len());
         for (part, text) in part_texts {
             parsed.push((part.clone(), text_to_pattern(text)?));
         }
 
         if self.get_entry(key).is_none() {
-            let Some(source) = source else {
-                return Err(format!(
-                    "No source entry for {key} to create a translation from."
-                ));
-            };
-            let Some(source_entry) = source.get_entry(key) else {
+            let Some(source_entry) = source_entry else {
                 return Err(format!(
                     "No source entry for {key} to create a translation from."
                 ));
             };
             let source_entry = source_entry.clone();
-            self.insert_cloned(source, &source_entry);
+            self.insert_cloned(source_order, &source_entry);
         }
 
         {
@@ -576,13 +591,14 @@ impl CatalogFile {
     /// added empty of translation (copied from the source). Returns the
     /// number of entries/attributes added.
     pub fn sync_from(&mut self, source: &CatalogFile) -> usize {
+        let source_order = source.entry_keys();
         let mut added = 0;
         for source_entry in source.resource.body.iter().cloned().collect::<Vec<_>>() {
             let Some(key) = entry_key(&source_entry) else {
                 continue;
             };
             if self.get_entry(&key).is_none() {
-                if self.insert_cloned(source, &source_entry).is_some() {
+                if self.insert_cloned(&source_order, &source_entry).is_some() {
                     if key.kind == EntryKind::Message {
                         for (part, _) in entry_parts(&source_entry) {
                             self.copied.insert((key.clone(), part));

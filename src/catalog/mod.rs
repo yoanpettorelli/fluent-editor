@@ -10,9 +10,9 @@ pub mod render;
 pub mod validate;
 
 pub use model::{
-    CatalogFile, EntryKey, EntryKind, EntryRef, ParseDiagnostic, PatternPart, entry_all_empty,
-    entry_comment, entry_key, entry_parts, hash_text, pattern_is_empty, pattern_to_text,
-    serialize_entry, text_to_pattern,
+    AstEntry, AstPattern, AstResource, CatalogFile, EntryKey, EntryKind, EntryRef, ParseDiagnostic,
+    PatternPart, entry_all_empty, entry_comment, entry_key, entry_parts, hash_text,
+    pattern_is_empty, pattern_to_text, serialize_entry, text_to_pattern,
 };
 pub use render::{RenderError, render_file};
 pub use validate::{
