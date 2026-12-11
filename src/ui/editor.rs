@@ -1,7 +1,7 @@
 //! Selected-message editor: side-by-side source/target pattern editing
 //! with live validation feedback.
 
-use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{self, RichText, ScrollArea, TextEdit, Ui};
 
 use fluent_editor::catalog::{
     AstEntry, EntryKey, MessageStatus, PatternPart, Severity, analyze_pattern, entry_comment,
@@ -97,12 +97,10 @@ impl FluentEditorApp {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "Valid edits are applied in memory immediately; use Save all \
-                         (or Ctrl/Cmd+S) to write files. Clearing every field removes \
-                         the translation.",
+                        "Valid edits apply immediately; Save all (Ctrl/Cmd+S) writes files.",
                     )
                     .weak()
-                    .size(12.0),
+                    .size(11.0),
                 );
             });
     }
@@ -120,7 +118,7 @@ impl FluentEditorApp {
                 RichText::new(snap.key.to_string())
                     .monospace()
                     .strong()
-                    .size(20.0),
+                    .size(16.0),
             );
             if snap.key.is_term() {
                 word_badge(ui, "term", super::theme::MUTED_BADGE);
@@ -143,10 +141,14 @@ impl FluentEditorApp {
         });
         if let Some(index) = position {
             ui.horizontal(|ui| {
-                ui.label(format!("{} of {}", index + 1, visible.len()));
+                ui.label(
+                    RichText::new(format!("{} of {}", index + 1, visible.len()))
+                        .weak()
+                        .size(11.0),
+                );
                 let has_prev = index > 0;
                 if ui
-                    .add_enabled(has_prev, egui::Button::new("Previous message"))
+                    .add_enabled(has_prev, egui::Button::new("Previous").small())
                     .clicked()
                 {
                     self.selected_entry = Some(visible[index - 1].key.to_string());
@@ -154,7 +156,7 @@ impl FluentEditorApp {
                 }
                 let has_next = index + 1 < visible.len();
                 if ui
-                    .add_enabled(has_next, egui::Button::new("Next message"))
+                    .add_enabled(has_next, egui::Button::new("Next").small())
                     .clicked()
                 {
                     self.selected_entry = Some(visible[index + 1].key.to_string());
@@ -195,10 +197,13 @@ impl FluentEditorApp {
         ui.horizontal_wrapped(|ui| match snap.translation_status {
             TranslationStatus::Approved => {
                 ui.label(
-                    RichText::new("Approval is current for this exact text.")
-                        .color(translation_status_color(TranslationStatus::Approved)),
+                    RichText::new("Approval current for this exact text.")
+                        .color(translation_status_color(TranslationStatus::Approved))
+                        .size(12.0),
                 );
-                if ui.button("Revoke approval").clicked()
+                if ui
+                    .add(egui::Button::new("Revoke").frame(false).small())
+                    .clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
                     match project.revoke_approval(&snap.target_locale, rel, &snap.key) {
@@ -214,14 +219,16 @@ impl FluentEditorApp {
             }
             TranslationStatus::NeedsReview => {
                 ui.label(
-                    RichText::new(
-                        "Needs review: this translation or its source changed \
-                             since approval.",
-                    )
-                    .color(translation_status_color(TranslationStatus::NeedsReview)),
+                    RichText::new("Changed since approval — needs review.")
+                        .color(translation_status_color(TranslationStatus::NeedsReview))
+                        .size(12.0),
                 );
                 if ui
-                    .add(egui::Button::new("Approve current text").fill(ACCENT))
+                    .add(
+                        egui::Button::new("Approve current text")
+                            .fill(ACCENT)
+                            .small(),
+                    )
                     .clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
@@ -238,7 +245,11 @@ impl FluentEditorApp {
             }
             TranslationStatus::Translated => {
                 if ui
-                    .add(egui::Button::new("Approve translation").fill(ACCENT))
+                    .add(
+                        egui::Button::new("Approve translation")
+                            .fill(ACCENT)
+                            .small(),
+                    )
                     .clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
@@ -252,26 +263,19 @@ impl FluentEditorApp {
                         Err(err) => self.error = Some(err.to_string()),
                     }
                 }
-                ui.label(
-                    RichText::new(
-                        "Approval records this exact source + translation text; \
-                             later edits will need review again.",
-                    )
-                    .weak()
-                    .size(12.0),
-                );
             }
             TranslationStatus::Missing if snap.identical_to_source => {
                 ui.label(
-                    RichText::new(
-                        "Identical to the source — counts as untranslated \
-                         until you approve keeping it.",
-                    )
-                    .weak()
-                    .size(12.0),
+                    RichText::new("Identical to source — untranslated until approved.")
+                        .weak()
+                        .size(12.0),
                 );
                 if ui
-                    .add(egui::Button::new("Keep source text & approve").fill(ACCENT))
+                    .add(
+                        egui::Button::new("Keep source text & approve")
+                            .fill(ACCENT)
+                            .small(),
+                    )
                     .clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
@@ -304,27 +308,20 @@ impl FluentEditorApp {
     fn comment_blocks(&self, ui: &mut Ui, snap: &EditorSnapshot) {
         let source_comment = snap.source.as_ref().and_then(entry_comment);
         let target_comment = snap.target.as_ref().and_then(entry_comment);
+        // Borderless: a small muted caption, then the comment itself.
         if let Some(comment) = &source_comment {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(
-                    RichText::new("Translator comment (source)")
-                        .strong()
-                        .size(12.0),
-                );
-                ui.label(RichText::new(comment).size(13.0));
-            });
+            ui.label(RichText::new("Comment · source").weak().size(11.0));
+            ui.label(RichText::new(comment).size(13.0));
         }
         if let Some(comment) = &target_comment
             && source_comment.as_deref() != Some(comment.as_str())
         {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!("Comment in {}", snap.target_locale))
-                        .strong()
-                        .size(12.0),
-                );
-                ui.label(RichText::new(comment).size(13.0));
-            });
+            ui.label(
+                RichText::new(format!("Comment · {}", snap.target_locale))
+                    .weak()
+                    .size(11.0),
+            );
+            ui.label(RichText::new(comment).size(13.0));
         }
     }
 
@@ -390,12 +387,21 @@ impl FluentEditorApp {
         snap: &EditorSnapshot,
         source_texts: &[(PatternPart, String)],
     ) {
-        ui.heading(RichText::new(format!("Source · {}", snap.source_locale)).size(14.0));
+        ui.label(
+            RichText::new(format!("Source · {}", snap.source_locale))
+                .strong()
+                .weak()
+                .size(12.0),
+        );
         if snap.source.is_none() {
-            ui.label(RichText::new("(not present in the source catalog)").weak());
+            ui.label(
+                RichText::new("(not present in the source catalog)")
+                    .weak()
+                    .size(12.0),
+            );
         }
         for (part, text) in source_texts {
-            ui.label(RichText::new(part.label()).strong().size(12.0));
+            ui.label(RichText::new(part.label()).weak().size(11.0));
             let mut owned = text.clone();
             ui.add(
                 TextEdit::multiline(&mut owned)
@@ -415,12 +421,13 @@ impl FluentEditorApp {
         } else {
             format!("Translation · {}", snap.target_locale)
         };
-        ui.heading(RichText::new(heading).size(14.0));
+        ui.label(RichText::new(heading).strong().weak().size(12.0));
         if snap.target.is_none() {
             ui.label(
                 RichText::new("Not translated yet — type the translation here.")
                     .weak()
-                    .italics(),
+                    .italics()
+                    .size(12.0),
             );
         }
         let copied = &snap.copied_parts;
@@ -430,7 +437,7 @@ impl FluentEditorApp {
                 (draft.part.clone(), draft.text.clone())
             };
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(part.label()).strong().size(12.0));
+                ui.label(RichText::new(part.label()).weak().size(11.0));
                 if copied.contains(&part) {
                     word_badge(
                         ui,
@@ -472,11 +479,14 @@ impl FluentEditorApp {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Placeholders in source:").weak().size(12.0));
+            ui.label(RichText::new("Placeholders:").weak().size(11.0));
             for var in &variables {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new(format!("{{ {var} }}")).monospace().size(12.0));
-                });
+                ui.label(
+                    RichText::new(format!("{{ {var} }}"))
+                        .weak()
+                        .monospace()
+                        .size(11.0),
+                );
             }
         });
     }
@@ -528,36 +538,29 @@ impl FluentEditorApp {
         if issues.is_empty() {
             if snap.target.is_some() && !snap.copied_parts.is_empty() {
                 // copied-warning already in model issues; nothing extra.
-            } else if issues.is_empty() && snap.validation.status.is_complete() {
+            } else if snap.validation.status.is_complete() {
                 ui.label(
                     RichText::new("Looks good — placeholders and plurals match the source.")
                         .color(status_color(MessageStatus::Complete))
-                        .size(13.0),
+                        .size(12.0),
                 );
             }
             return;
         }
 
-        let has_errors = issues.iter().any(|i| matches!(i.severity, Severity::Error));
-        let fill = if has_errors {
-            Color32::from_rgba_unmultiplied(192, 45, 38, 22)
-        } else {
-            Color32::from_rgba_unmultiplied(176, 106, 0, 26)
-        };
-        egui::Frame::group(ui.style()).fill(fill).show(ui, |ui| {
-            ui.label(RichText::new("Validation").strong().size(13.0));
-            for issue in &issues {
-                let kind = match issue.severity {
-                    Severity::Error => "Error",
-                    Severity::Warning => "Warning",
-                };
-                ui.label(
-                    RichText::new(format!("{kind}: {}", issue.message))
-                        .color(severity_color(issue.severity))
-                        .size(13.0),
-                );
-            }
-        });
+        // Borderless: plain colored lines (severity is already in the
+        // text, so no box or fill is needed to convey it).
+        for issue in &issues {
+            let kind = match issue.severity {
+                Severity::Error => "Error",
+                Severity::Warning => "Warning",
+            };
+            ui.label(
+                RichText::new(format!("{kind}: {}", issue.message))
+                    .color(severity_color(issue.severity))
+                    .size(12.0),
+            );
+        }
         let _ = ACCENT;
     }
 }
