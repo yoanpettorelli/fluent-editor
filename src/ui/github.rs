@@ -1959,7 +1959,7 @@ mod tests {
         assert!(!is_safe_http_url("file:///etc/passwd"));
         assert!(!is_safe_http_url("https://github.com.evil.example/phish"));
         assert!(!is_safe_http_url("https://github.com@evil.example/phish"));
-        assert!(message_looks_like_token("Translations: update fr", "tok123") == false);
+        assert!(!message_looks_like_token("Translations: update fr", "tok123"));
         assert!(message_looks_like_token("release tok123 now", "tok123"));
         assert!(message_looks_like_token(
             "oops github_pat_11ABCDEFG0",
