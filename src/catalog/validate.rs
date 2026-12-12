@@ -16,7 +16,7 @@
 //! Severity matters for status only through errors: a message with at
 //! least one [`Severity::Error`] is invalid; warnings keep it complete.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fluent_syntax::ast;
 
@@ -110,6 +110,19 @@ pub struct PatternInfo {
     pub message_refs: BTreeSet<String>,
     /// Term references such as `-brand`.
     pub term_refs: BTreeSet<String>,
+    /// Occurrence counts per variable (set membership alone cannot
+    /// tell a dropped second use from a renamed selector).
+    pub variable_counts: BTreeMap<String, usize>,
+    /// Occurrence counts per function call name.
+    pub function_counts: BTreeMap<String, usize>,
+    /// Occurrence counts per message reference.
+    pub message_ref_counts: BTreeMap<String, usize>,
+    /// Occurrence counts per term reference.
+    pub term_ref_counts: BTreeMap<String, usize>,
+    /// Variables used as a select selector (`$count` in `{ $count -> … }`).
+    /// Their occurrence count legitimately varies with variant count
+    /// (each variant may interpolate it), so they are compared as a set.
+    pub selector_variables: BTreeSet<String>,
     /// Select expressions in traversal order (nested ones included).
     pub selects: Vec<SelectInfo>,
 }
@@ -187,9 +200,12 @@ fn render_inline(expr: &ast::InlineExpression<String>) -> String {
 fn collect_inline(expr: &ast::InlineExpression<String>, info: &mut PatternInfo) {
     match expr {
         ast::InlineExpression::VariableReference { id } => {
-            info.variables.insert(format!("${}", id.name));
+            let name = format!("${}", id.name);
+            *info.variable_counts.entry(name.clone()).or_default() += 1;
+            info.variables.insert(name);
         }
         ast::InlineExpression::FunctionReference { id, arguments } => {
+            *info.function_counts.entry(id.name.clone()).or_default() += 1;
             info.functions.insert(id.name.clone());
             for arg in &arguments.positional {
                 collect_inline(arg, info);
@@ -203,6 +219,7 @@ fn collect_inline(expr: &ast::InlineExpression<String>, info: &mut PatternInfo) 
                 Some(attr) => format!("{}.{attr_name}", id.name, attr_name = attr.name),
                 None => id.name.clone(),
             };
+            *info.message_ref_counts.entry(rendered.clone()).or_default() += 1;
             info.message_refs.insert(rendered);
         }
         ast::InlineExpression::TermReference {
@@ -222,6 +239,7 @@ fn collect_inline(expr: &ast::InlineExpression<String>, info: &mut PatternInfo) 
                 Some(attr) => format!("-{}.{attr_name}", id.name, attr_name = attr.name),
                 None => format!("-{}", id.name),
             };
+            *info.term_ref_counts.entry(rendered.clone()).or_default() += 1;
             info.term_refs.insert(rendered);
         }
         ast::InlineExpression::StringLiteral { .. }
@@ -267,6 +285,9 @@ fn collect_expression(expression: &ast::Expression<String>, info: &mut PatternIn
                 default_count,
                 empty_variant_keys,
             });
+            if let ast::InlineExpression::VariableReference { id } = selector {
+                info.selector_variables.insert(format!("${}", id.name));
+            }
             collect_inline(selector, info);
             for variant in variants {
                 collect_pattern(&variant.value, info);
@@ -331,6 +352,48 @@ fn label_prefix(part: &PatternPart) -> String {
     }
 }
 
+/// Compare occurrence counts of one placeholder kind between source and
+/// target, reporting missing, unexpected, and count-changed uses.
+fn compare_occurrence_counts(
+    label: &str,
+    kind: &str,
+    display: &dyn Fn(&str) -> String,
+    src: &BTreeMap<String, usize>,
+    tgt: &BTreeMap<String, usize>,
+    skip_count_mismatch: &BTreeSet<String>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let names: BTreeSet<&String> = src.keys().chain(tgt.keys()).collect();
+    for name in names {
+        let sc = src.get(name).copied().unwrap_or(0);
+        let tc = tgt.get(name).copied().unwrap_or(0);
+        if sc == tc {
+            continue;
+        }
+        // Selector variables repeat legitimately per variant; only
+        // presence/absence is meaningful for them (handled below).
+        if sc > 0 && tc > 0 && skip_count_mismatch.contains(name.as_str()) {
+            continue;
+        }
+        if sc > 0 && tc == 0 {
+            issues.push(ValidationIssue::error(format!(
+                "{label}missing {kind} {{ {} }}",
+                display(name)
+            )));
+        } else if tc > 0 && sc == 0 {
+            issues.push(ValidationIssue::error(format!(
+                "{label}unexpected {kind} {{ {} }} not present in the source",
+                display(name)
+            )));
+        } else {
+            issues.push(ValidationIssue::error(format!(
+                "{label}{kind} {{ {} }} appears {sc} times in the source but {tc} times in the translation",
+                display(name)
+            )));
+        }
+    }
+}
+
 /// Compare one target pattern against its source pattern.
 fn validate_pattern_pair(
     part: &PatternPart,
@@ -346,9 +409,10 @@ fn validate_pattern_pair(
 
     // Pair select expressions by traversal order (source selects are the
     // reference). A selector rename is reported once, here, instead of as
-    // a missing+unexpected variable pair below.
-    let mut renamed_src_vars: BTreeSet<&str> = BTreeSet::new();
-    let mut renamed_tgt_vars: BTreeSet<&str> = BTreeSet::new();
+    // a missing+unexpected variable pair below; renamed pairs are tracked
+    // per-occurrence so a rename in one select cannot mask a genuinely
+    // dropped use of the same variable elsewhere.
+    let mut renamed_pairs: Vec<(String, String)> = Vec::new();
     if src.selects.len() != tgt.selects.len() {
         issues.push(ValidationIssue::error(format!(
             "{label}select expression count differs from the source (source: {}, translation: {})",
@@ -362,11 +426,31 @@ fn validate_pattern_pair(
                 "{label}select selector changed from {} to {} by the translation",
                 src_sel.selector, tgt_sel.selector
             )));
-            renamed_src_vars.insert(src_sel.selector.as_str());
-            renamed_tgt_vars.insert(tgt_sel.selector.as_str());
+            if src_sel.selector.starts_with('$') && tgt_sel.selector.starts_with('$') {
+                renamed_pairs.push((src_sel.selector.clone(), tgt_sel.selector.clone()));
+            }
         }
         let source_pluralish = src_sel.keys.iter().any(|k| is_plural_category(k));
         let target_pluralish = tgt_sel.keys.iter().any(|k| is_plural_category(k));
+        // Every source variant key must survive in the translation — a
+        // renamed/dropped key silently falls back to the default variant
+        // at runtime. Sole exception: a plural category the target
+        // locale's CLDR rules never produce (e.g. [one] in Japanese).
+        for key in &src_sel.keys {
+            if tgt_sel.keys.contains(key) {
+                continue;
+            }
+            let locale_never_produces = source_pluralish
+                && target_pluralish
+                && is_plural_category(key)
+                && expected_plural_categories(target_locale)
+                    .is_some_and(|cats| !cats.contains(&key.as_str()));
+            if !locale_never_produces {
+                issues.push(ValidationIssue::error(format!(
+                    "{label}missing select variant [{key}] from the source"
+                )));
+            }
+        }
         if source_pluralish
             && target_pluralish
             && let Some(expected) = expected_plural_categories(target_locale)
@@ -394,50 +478,58 @@ fn validate_pattern_pair(
         validate_select_standalone(select, &label, issues);
     }
 
-    for var in src.variables.difference(&tgt.variables) {
-        if !renamed_src_vars.contains(var.as_str()) {
-            issues.push(ValidationIssue::error(format!(
-                "{label}missing placeholder {{ {var} }}"
-            )));
+    // Occurrence-count comparison (not just set membership): a variable
+    // used twice in the source and once in the translation is missing a
+    // use, even though the set difference is empty. Selector renames are
+    // discounted per renamed select, on both sides.
+    let mut variable_counts_src = src.variable_counts.clone();
+    let mut variable_counts_tgt = tgt.variable_counts.clone();
+    for (s, t) in &renamed_pairs {
+        if let Some(c) = variable_counts_src.get_mut(s) {
+            *c = c.saturating_sub(1);
+        }
+        if let Some(c) = variable_counts_tgt.get_mut(t) {
+            *c = c.saturating_sub(1);
         }
     }
-    for var in tgt.variables.difference(&src.variables) {
-        if !renamed_tgt_vars.contains(var.as_str()) {
-            issues.push(ValidationIssue::error(format!(
-                "{label}unexpected placeholder {{ {var} }} not present in the source"
-            )));
-        }
-    }
-    for name in src.functions.difference(&tgt.functions) {
-        issues.push(ValidationIssue::error(format!(
-            "{label}missing function call {{ {name}(…) }}"
-        )));
-    }
-    for name in tgt.functions.difference(&src.functions) {
-        issues.push(ValidationIssue::error(format!(
-            "{label}unexpected function {{ {name}(…) }} not present in the source"
-        )));
-    }
-    for reference in src.message_refs.difference(&tgt.message_refs) {
-        issues.push(ValidationIssue::error(format!(
-            "{label}missing message reference {{ {reference} }}"
-        )));
-    }
-    for reference in tgt.message_refs.difference(&src.message_refs) {
-        issues.push(ValidationIssue::error(format!(
-            "{label}unexpected message reference {{ {reference} }} not present in the source"
-        )));
-    }
-    for reference in src.term_refs.difference(&tgt.term_refs) {
-        issues.push(ValidationIssue::error(format!(
-            "{label}missing term reference {{ {reference} }}"
-        )));
-    }
-    for reference in tgt.term_refs.difference(&src.term_refs) {
-        issues.push(ValidationIssue::error(format!(
-            "{label}unexpected term reference {{ {reference} }} not present in the source"
-        )));
-    }
+    let mut selector_vars = src.selector_variables.clone();
+    selector_vars.extend(tgt.selector_variables.iter().cloned());
+    compare_occurrence_counts(
+        &label,
+        "placeholder",
+        &|n| n.to_string(),
+        &variable_counts_src,
+        &variable_counts_tgt,
+        &selector_vars,
+        issues,
+    );
+    compare_occurrence_counts(
+        &label,
+        "function call",
+        &|n| format!("{n}(…)"),
+        &src.function_counts,
+        &tgt.function_counts,
+        &BTreeSet::new(),
+        issues,
+    );
+    compare_occurrence_counts(
+        &label,
+        "message reference",
+        &|n| n.to_string(),
+        &src.message_ref_counts,
+        &tgt.message_ref_counts,
+        &BTreeSet::new(),
+        issues,
+    );
+    compare_occurrence_counts(
+        &label,
+        "term reference",
+        &|n| n.to_string(),
+        &src.term_ref_counts,
+        &tgt.term_ref_counts,
+        &BTreeSet::new(),
+        issues,
+    );
 
     if !suppress_identical_warning
         && !pattern_is_empty(target)
@@ -552,6 +644,14 @@ pub fn validate_entry(
                     "This message does not exist in the source catalog.",
                 ));
             }
+            // Target-only entries get no source comparison, but their
+            // selects must still satisfy the standalone rules.
+            for (part, pattern) in &target_parts {
+                let info = analyze_pattern(pattern);
+                for select in &info.selects {
+                    validate_select_standalone(select, &label_prefix(part), &mut issues);
+                }
+            }
         }
         Some(source_entry) => {
             let source_parts = entry_parts(source_entry);
@@ -593,12 +693,16 @@ pub fn validate_entry(
                 }
             }
             // Attributes the source does not have.
-            for (part, _) in &target_parts {
+            for (part, pattern) in &target_parts {
                 if !source_parts.iter().any(|(p, _)| p == part) {
                     issues.push(ValidationIssue::warning(format!(
                         "Extra attribute {} not present in the source.",
                         part.label()
                     )));
+                    let info = analyze_pattern(pattern);
+                    for select in &info.selects {
+                        validate_select_standalone(select, &label_prefix(part), &mut issues);
+                    }
                 }
             }
         }
@@ -640,6 +744,84 @@ mod tests {
         );
         assert!(expected_plural_categories("zh").unwrap() == ["other"]);
         assert!(expected_plural_categories("xx").is_none());
+    }
+
+    #[test]
+    fn renamed_select_variant_key_is_invalid() {
+        let src = entry(
+            "greet = { $gender ->\n    [male] He\n   *[female] She\n}\n",
+            "greet",
+        );
+        let tgt = entry(
+            "greet = { $gender ->\n    [male] She\n   *[neutral] She\n}\n",
+            "greet",
+        );
+        let v = validate_entry(Some(&src), Some(&tgt), &[], "fr", false);
+        assert_eq!(v.status, MessageStatus::Invalid, "{:?}", v.issues);
+        assert!(
+            v.issues
+                .iter()
+                .any(|i| i.message.contains("missing select variant [female]")),
+            "{:?}",
+            v.issues
+        );
+    }
+
+    #[test]
+    fn plural_category_never_produced_by_locale_may_be_dropped() {
+        // Japanese CLDR cardinals only ever select "other"; dropping the
+        // English [one] variant is legitimate there.
+        let src = entry(
+            "items = { $count ->\n    [one] One item\n   *[other] { $count } items\n}\n",
+            "items",
+        );
+        let tgt = entry(
+            "items = { $count ->\n   *[other] { $count } items-ja\n}\n",
+            "items",
+        );
+        let v = validate_entry(Some(&src), Some(&tgt), &[], "ja", false);
+        assert_eq!(v.status, MessageStatus::Complete, "{:?}", v.issues);
+    }
+
+    #[test]
+    fn dropped_second_placeholder_occurrence_is_invalid() {
+        let src = entry("pair = { $name } and { $name }\n", "pair");
+        let tgt = entry("pair = { $name } seulement\n", "pair");
+        let v = validate_entry(Some(&src), Some(&tgt), &[], "fr", false);
+        assert_eq!(v.status, MessageStatus::Invalid, "{:?}", v.issues);
+        assert!(
+            v.issues
+                .iter()
+                .any(|i| i.message.contains("appears 2 times")),
+            "{:?}",
+            v.issues
+        );
+    }
+
+    #[test]
+    fn selector_rename_does_not_mask_dropped_variable() {
+        // $count is renamed in the selector AND dropped from a variant:
+        // the per-occurrence accounting must still catch the drop.
+        let src = entry(
+            "items = { $count ->\n    [one] { $count } item\n   *[other] { $count } items\n}\n",
+            "items",
+        );
+        let tgt = entry(
+            "items = { $n ->\n    [one] Un article\n   *[other] { $count } articles\n}\n",
+            "items",
+        );
+        let v = validate_entry(Some(&src), Some(&tgt), &[], "fr", false);
+        assert_eq!(v.status, MessageStatus::Invalid, "{:?}", v.issues);
+    }
+
+    #[test]
+    fn target_only_entry_selects_are_validated_standalone() {
+        let tgt = entry(
+            "extra = { $count ->\n    [one] Un\n    [tow] Deux\n   *[other] Plusieurs\n}\n",
+            "extra",
+        );
+        let v = validate_entry(None, Some(&tgt), &[], "fr", false);
+        assert_eq!(v.status, MessageStatus::Invalid, "{:?}", v.issues);
     }
 
     #[test]
