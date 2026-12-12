@@ -5,14 +5,78 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+# Cancel superseded PR runs; never cancel a push-to-main run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  check:
-    name: fmt/clippy/test/build (${{ matrix.os }})
+  lint:
+    name: fmt/clippy (pinned toolchain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml pins the exact compiler (and components);
+      # installing it before rust-cache keeps cache keys stable across
+      # runs so dependencies are not recompiled under a new rustc.
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Shared across all CI jobs on a runner OS; the release
+          # workflow uses a separate "release" key (see release.yml).
+          shared-key: dev-test
+
+      # winit (Wayland/X11) links against these system libraries on Linux.
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libx11-dev libxkbcommon-x11-dev
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (warnings denied)
+        run: cargo clippy --all-targets --features screenshot,github --locked -- -D warnings
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Precompiled binary — never `cargo install cargo-audit`, which
+      # would recompile the tool (and its dependencies) on every run.
+      - name: Install cargo-audit (precompiled)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock
+        run: cargo audit
+
+  test:
+    name: test/build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -23,10 +87,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust (stable, fmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
         with:
-          components: rustfmt, clippy
+          shared-key: dev-test
 
       # winit (Wayland/X11) links against these system libraries on Linux.
       - name: Install Linux GUI dependencies
@@ -35,18 +101,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libx11-dev libxkbcommon-x11-dev
 
-      - name: Format check
-        if: runner.os == 'Linux'
-        run: cargo fmt --all --check
+      - name: Test (default features)
+        run: cargo test --locked
 
-      - name: Clippy (warnings denied)
-        if: runner.os == 'Linux'
-        run: cargo clippy --all-targets --features screenshot,github -- -D warnings
+      - name: Test (GitHub feature)
+        run: cargo test --locked --features github
 
-      - name: Test
-        run: |
-          cargo test
-          cargo test --features github
-
-      - name: Build (release)
-        run: cargo build --release
+      # The configuration distributed binaries are built with.
+      - name: Build (release, GitHub feature)
+        run: cargo build --release --locked --features github
