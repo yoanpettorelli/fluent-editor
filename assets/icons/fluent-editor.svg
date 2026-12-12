@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">Fluent Editor</title>
+  <!-- Source of truth for the icon set. The PNG (1024/512/256), ICO and
+       ICNS files next to this file are derived from it (rounded accent
+       square #3451D1 with a white geometric "F"). Regenerate them rather
+       than editing the rasters by hand. -->
+  <rect x="48" y="48" width="928" height="928" rx="200" fill="#3451D1"/>
+  <path d="M360 264H700V384H480V464H650V564H480V760H360Z" fill="#FFFFFF"/>
+</svg>
