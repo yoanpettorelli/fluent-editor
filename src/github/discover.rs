@@ -205,10 +205,13 @@ pub fn discover(
         .into_values()
         .max_by(|a, b| {
             let score = |l: &DiscoveredLayout| {
+                let container_bonus =
+                    usize::from(CONTAINER_CANDIDATES.contains(&l.locales_root_rel.as_str()));
                 (
                     l.catalogs.len() * l.locales.len().max(1),
-                    l.catalogs.len(),
+                    container_bonus,
                     l.locales.len(),
+                    l.catalogs.len(),
                     std::cmp::Reverse(l.directory.matches('/').count()),
                     std::cmp::Reverse(l.directory.clone()),
                     std::cmp::Reverse(l.locales_root_rel.clone()),

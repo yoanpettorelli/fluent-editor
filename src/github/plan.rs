@@ -35,10 +35,13 @@ fn is_approvals(path: &str) -> bool {
 }
 
 /// Classify every path in the union of the three manifests.
+/// `previously_synced` distinguishes "deleted locally" (the file
+/// was synced before) from "never downloaded yet" (first sync).
 pub fn classify(
     local: &BTreeMap<String, String>,
     remote: &Manifest,
     base: &Manifest,
+    previously_synced: &BTreeSet<String>,
 ) -> Vec<FilePlan> {
     let mut paths: BTreeSet<&str> = BTreeSet::new();
     paths.extend(local.keys().map(String::as_str));
@@ -60,9 +63,12 @@ pub fn classify(
                 (l, Some(_), b) if l == b => PlanKind::Download,
                 (None, Some(_), None) => PlanKind::Download,
                 (Some(_), None, None) => PlanKind::Upload,
-                // Deletions.
+                // Deletions. A path that was never synced and is
+                // absent locally is simply not downloaded yet.
                 (None, Some(_), Some(b)) if Some(b) == r => {
-                    if is_approvals(path) {
+                    if !previously_synced.contains(path) {
+                        PlanKind::Download
+                    } else if is_approvals(path) {
                         PlanKind::DeleteRemote
                     } else {
                         PlanKind::Conflict(format!(
@@ -153,7 +159,11 @@ mod tests {
             ("new-local.ftl", "1"),
             // gone-local + approvals deleted locally
         ]);
-        let plans = classify(&local_map, &remote, &base);
+        let synced: BTreeSet<String> = ["gone-local.ftl", "app.approvals.json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let plans = classify(&local_map, &remote, &base, &synced);
         assert_eq!(kind(&plans, "a.ftl"), PlanKind::Unchanged);
         assert_eq!(kind(&plans, "b.ftl"), PlanKind::Upload);
         assert_eq!(kind(&plans, "c.ftl"), PlanKind::Download);
@@ -175,7 +185,22 @@ mod tests {
     fn approvals_deletion_only_when_path_is_approvals() {
         let base = manifest(&[("x/app.approvals.json", "1"), ("x/app.ftl", "1")]);
         let remote = base.clone();
-        let plans = classify(&local(&[("x/app.ftl", "1")]), &remote, &base);
+        let synced: BTreeSet<String> = ["x/app.approvals.json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let plans = classify(&local(&[("x/app.ftl", "1")]), &remote, &base, &synced);
         assert_eq!(kind(&plans, "x/app.approvals.json"), PlanKind::DeleteRemote);
+    }
+
+    #[test]
+    fn never_synced_absent_local_file_downloads_instead_of_conflicting() {
+        let base = manifest(&[("de/app.ftl", "1")]);
+        let remote = base.clone();
+        let plans = classify(&local(&[]), &remote, &base, &BTreeSet::new());
+        assert_eq!(kind(&plans, "de/app.ftl"), PlanKind::Download);
+        let synced: BTreeSet<String> = ["de/app.ftl"].iter().map(|s| s.to_string()).collect();
+        let plans = classify(&local(&[]), &remote, &base, &synced);
+        assert!(matches!(kind(&plans, "de/app.ftl"), PlanKind::Conflict(_)));
     }
 }

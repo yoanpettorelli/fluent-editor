@@ -302,12 +302,23 @@ impl ResolvedLayout {
         } else if self.locales_root_rel.is_empty() {
             rel.contains('/')
         } else {
-            rel.starts_with(&format!("{}/", self.locales_root_rel))
+            // Either the local path already includes the container
+            // (`locales/fr/app.ftl` from the project root) or the
+            // opened folder *is* the container (`fr/app.ftl`).
+            true
         };
         if !in_locales {
             return None;
         }
-        Some(join_slash(&self.directory, &rel))
+        let under_locales = if self.single_locale
+            || self.locales_root_rel.is_empty()
+            || rel.starts_with(&format!("{}/", self.locales_root_rel))
+        {
+            rel.clone()
+        } else {
+            join_slash(&self.locales_root_rel, &rel)
+        };
+        Some(join_slash(&self.directory, &under_locales))
     }
 
     /// Project-relative path for a repo path inside the layout.

@@ -390,6 +390,7 @@ impl FluentEditorApp {
             local_files,
             local_locales_root_rel: project.locales_root_rel_to_root(),
             local_single_locale: project.is_single_locale_project(),
+            state: fluent_editor::github::state::load_state(project.root()),
         })
     }
 

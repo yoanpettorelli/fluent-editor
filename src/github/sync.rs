@@ -55,6 +55,9 @@ pub struct SyncRequest {
     /// Local layout hint from the open project.
     pub local_locales_root_rel: String,
     pub local_single_locale: bool,
+    /// Previously synced state (distinguishes local deletions from
+    /// never-downloaded files).
+    pub state: super::state::SyncState,
 }
 
 /// Everything the Sync dialog renders. Lists contain repo paths.
@@ -512,7 +515,17 @@ fn compute_plan<T: GitHubTransport>(
         }
     }
 
-    let plans = plan::classify(&local_shas, &remote_manifest, &base_manifest);
+    let previously_synced: BTreeSet<String> = request
+        .state
+        .branch(&branch)
+        .map(|b| b.files.keys().cloned().collect())
+        .unwrap_or_default();
+    let plans = plan::classify(
+        &local_shas,
+        &remote_manifest,
+        &base_manifest,
+        &previously_synced,
+    );
 
     // --- resolve both-changed paths via merge -----------------------------
     let mut uploads: BTreeMap<String, String> = BTreeMap::new();
@@ -717,6 +730,29 @@ fn compute_plan<T: GitHubTransport>(
     })
 }
 
+/// Repo path -> local project-relative path for downloads. When
+/// the opened folder is the locales container itself, the
+/// container segment is stripped (the local hint is then empty).
+fn to_local_rel(
+    layout: &ResolvedLayout,
+    request: &SyncRequest,
+    repo_path: &str,
+) -> Option<PathBuf> {
+    let base = layout.local_rel_for_repo_path(repo_path)?;
+    if layout.single_locale
+        || layout.locales_root_rel.is_empty()
+        || request.local_locales_root_rel == layout.locales_root_rel
+    {
+        return Some(base);
+    }
+    if request.local_locales_root_rel.is_empty()
+        && let Ok(stripped) = base.strip_prefix(&layout.locales_root_rel)
+    {
+        return Some(stripped.to_path_buf());
+    }
+    Some(base)
+}
+
 fn approvals_location(layout: &ResolvedLayout, repo_path: &str) -> (String, String) {
     let catalog = repo_path
         .strip_suffix(crate::metadata::APPROVALS_SUFFIX)
@@ -797,9 +833,7 @@ pub fn execute_sync<T: GitHubTransport>(
             continue;
         };
         let text = fetch_text(transport, &target_owner, &target_repo, entry)?;
-        let local_rel = plan
-            .layout
-            .local_rel_for_repo_path(repo_path)
+        let local_rel = to_local_rel(&plan.layout, request, repo_path)
             .ok_or_else(|| invalid(format!("cannot map {repo_path} to a local path")))?;
         downloads.push(DownloadedFile {
             repo_path: repo_path.clone(),
@@ -809,9 +843,7 @@ pub fn execute_sync<T: GitHubTransport>(
     }
     // Merged files also replace the local copy.
     for repo_path in &plan.preview.merges {
-        let local_rel = plan
-            .layout
-            .local_rel_for_repo_path(repo_path)
+        let local_rel = to_local_rel(&plan.layout, request, repo_path)
             .ok_or_else(|| invalid(format!("cannot map {repo_path} to a local path")))?;
         let text = if plan.deletions.contains(repo_path) {
             None
