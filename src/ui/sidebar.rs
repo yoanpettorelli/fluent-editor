@@ -10,14 +10,14 @@
 //! Table's own file filter and the Overview's Files card would
 //! otherwise duplicate.
 
-use eframe::egui::{self, Align2, ComboBox, CornerRadius, FontId, ScrollArea, Sense, Ui};
+use eframe::egui::{self, Align2, CornerRadius, FontId, ScrollArea, Sense, Ui};
 
 use fluent_editor::catalog::MessageStatus;
 
 use super::app::{FluentEditorApp, View};
 use super::theme::{
-    ACCENT, ACCENT_SOFT, INK, MISSING, MUTED, ellipsize, locale_name, nav_item, section_title,
-    semi, status_color, text,
+    ACCENT, ACCENT_SOFT, INK, MISSING, MUTED, ellipsize, ghost_button, locale_name, nav_item,
+    section_title, semi, status_color, styled_combo, text,
 };
 
 /// Estimated height of the fixed actions block at the bottom of the
@@ -64,16 +64,16 @@ impl FluentEditorApp {
 
             // Source-locale picker (compact combo, same behavior as before).
             let mut chosen_source: Option<String> = None;
-            ComboBox::from_id_salt("source_locale")
-                .selected_text(text(format!("Source: {source}"), 12.0, MUTED))
-                .width(content_width)
-                .show_ui(ui, |ui| {
+            styled_combo("source_locale", &format!("Source: {source}"), content_width).show_ui(
+                ui,
+                |ui| {
                     for code in &codes {
                         if ui.selectable_label(code == &source, code).clicked() {
                             chosen_source = Some(code.clone());
                         }
                     }
-                });
+                },
+            );
             if let Some(code) = chosen_source {
                 if let Some(project) = self.project.as_mut() {
                     let _ = project.set_source_locale(&code);
@@ -83,13 +83,7 @@ impl FluentEditorApp {
             if !saved_source {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(text("not remembered", 11.0, MUTED));
-                    if ui
-                        .add(
-                            egui::Button::new(semi("Remember", 12.0, ACCENT))
-                                .frame(false)
-                                .small(),
-                        )
-                        .clicked()
+                    if ui.add(ghost_button("Remember", ACCENT).small()).clicked()
                         && let Some(project) = self.project.as_mut()
                     {
                         let current = project.source_locale().to_string();
@@ -290,7 +284,7 @@ impl FluentEditorApp {
             }
             if let Some(url) = self.github.pr_url().map(str::to_string)
                 && ui
-                    .add(egui::Button::new(semi("Open pull request ↗", 11.5, ACCENT)).small())
+                    .add(ghost_button("Open pull request ↗", ACCENT).small())
                     .clicked()
             {
                 super::github::open_external_url(&ctx, &url);

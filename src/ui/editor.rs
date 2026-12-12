@@ -18,8 +18,8 @@ use super::app::{FluentEditorApp, MessageRow, StatusFilter};
 use super::theme::{
     ACCENT, ACCENT_SOFT, APPROVED, APPROVED_SOFT, BG, BORDER, INK, MISSING, MISSING_SOFT, MUTED,
     REVIEW, REVIEW_SOFT, chip, ellipsize, inner_rect, locale_name, measure, mono_semi,
-    mono_semibold_family, paint_card, pill, semi, semibold_family, severity_color, text,
-    translation_status_color,
+    mono_semibold_family, paint_card, pill, primary_button, secondary_button, semi,
+    semibold_family, severity_color, text, text_input, translation_status_color,
 };
 
 const LIST_ROW_HEIGHT: f32 = 56.0;
@@ -155,7 +155,7 @@ impl FluentEditorApp {
         let search_w = (ui.available_width() - chips_w - 8.0).max(170.0);
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                TextEdit::singleline(&mut self.search)
+                text_input(&mut self.search)
                     .hint_text("Search messages")
                     .desired_width(search_w),
             );
@@ -226,7 +226,10 @@ impl FluentEditorApp {
                     13.0,
                     MUTED,
                 ));
-                if ui.button("Clear search and filters").clicked() {
+                if ui
+                    .add(secondary_button("Clear search and filters"))
+                    .clicked()
+                {
                     self.search.clear();
                     self.filter = StatusFilter::All;
                 }
@@ -393,7 +396,7 @@ impl FluentEditorApp {
                         if ui
                             .add_enabled(
                                 index + 1 < rows.len(),
-                                egui::Button::new(semi("Next message", 13.0, INK)),
+                                secondary_button("Next message"),
                             )
                             .clicked()
                         {
@@ -458,10 +461,7 @@ impl FluentEditorApp {
                 12.5,
                 REVIEW,
             ));
-            if ui
-                .add(egui::Button::new(semi("Create file structure", 12.0, INK)).small())
-                .clicked()
-            {
+            if ui.add(secondary_button("Create file structure")).clicked() {
                 let (rel2, target2) = (rel.clone(), snap.target_locale.clone());
                 match self.project.as_mut().unwrap().sync_file(&target2, &rel2) {
                     Ok(_) => {
@@ -483,13 +483,10 @@ impl FluentEditorApp {
             return;
         }
         let rel = self.selected_file.clone();
-        let accent_button =
-            |label: &str| egui::Button::new(semi(label, 13.0, egui::Color32::WHITE)).fill(ACCENT);
+        let accent_button = |label: &str| primary_button(label);
         ui.horizontal_wrapped(|ui| match snap.translation_status {
             TranslationStatus::Approved => {
-                if ui
-                    .add(egui::Button::new(semi("Revoke", 13.0, INK)))
-                    .clicked()
+                if ui.add(secondary_button("Revoke")).clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
                     match project.revoke_approval(&snap.target_locale, rel, &snap.key) {

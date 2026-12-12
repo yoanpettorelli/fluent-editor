@@ -3,13 +3,11 @@
 //! flat — no shadows or gradients, one 8px corner radius, 1px borders.
 
 use eframe::egui::{
-    Align2, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Frame, Margin, Painter, Rect, Response, RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit,
-    TextStyle, Theme, Ui, Visuals, Window, pos2, vec2,
+    Align2, Button, Color32, ComboBox, Context, CornerRadius, FontData, FontDefinitions,
+    FontFamily, FontId, Frame, Margin, Painter, Rect, Response, RichText, Sense, Shadow, Stroke,
+    StrokeKind, TextEdit, TextStyle, Theme, Ui, Visuals, Window, pos2, vec2,
 };
 
-#[cfg(feature = "github")]
-use eframe::egui::ComboBox;
 use fluent_editor::catalog::{MessageStatus, Severity};
 use fluent_editor::project::TranslationStatus;
 
@@ -274,7 +272,6 @@ fn input_frame() -> Frame {
 }
 
 /// Combo box with the themed selected-text style and width.
-#[cfg(feature = "github")]
 pub fn styled_combo<'a>(id_salt: &'a str, selected: &'a str, width: f32) -> ComboBox<'a> {
     ComboBox::from_id_salt(id_salt)
         .selected_text(semi(selected.to_string(), 13.5, INK))

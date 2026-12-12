@@ -15,8 +15,8 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, ComboBox, CornerRadius, FontFamily, FontId, Label, PopupCloseBehavior, ScrollArea, Sense,
-    Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
+    self, CornerRadius, FontFamily, FontId, Label, PopupCloseBehavior, ScrollArea, Sense, Stroke,
+    TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 
 use fluent_editor::catalog::EntryKey;
@@ -27,8 +27,9 @@ use fluent_editor::project::{
 use super::app::FluentEditorApp;
 use super::layout::allocate_column_widths;
 use super::theme::{
-    ACCENT, APPROVED, BG, BORDER, INK, MISSING, MUTED, REVIEW, chip, locale_name, measure,
-    mono_semi, paint_card, semi, semibold_family, text, translation_status_color,
+    ACCENT, APPROVED, BG, BORDER, INK, MISSING, MUTED, REVIEW, chip, ghost_button, locale_name,
+    measure, mono_semi, paint_card, primary_button, secondary_button, semi, semibold_family,
+    styled_combo, text, text_input, translation_status_color,
 };
 
 const KEY_COLUMN: &str = "__key";
@@ -255,7 +256,7 @@ impl FluentEditorApp {
                             13.0,
                             MUTED,
                         ));
-                        if ui.button("Clear search and filter").clicked() {
+                        if ui.add(secondary_button("Clear search and filter")).clicked() {
                             self.table_search.clear();
                             self.table_status_filter = None;
                         }
@@ -298,7 +299,7 @@ impl FluentEditorApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                TextEdit::singleline(&mut self.table_search)
+                text_input(&mut self.table_search)
                     .hint_text("Search keys and text in every language")
                     .desired_width(search_w),
             );
@@ -308,28 +309,25 @@ impl FluentEditorApp {
                 None => "All files".to_string(),
             };
             let mut chosen_file: Option<Option<PathBuf>> = None;
-            ComboBox::from_id_salt("table_file_filter")
-                .selected_text(file_label)
-                .width(file_w)
-                .show_ui(ui, |ui| {
+            styled_combo("table_file_filter", &file_label, file_w).show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.table_file_filter.is_none(), "All files")
+                    .clicked()
+                {
+                    chosen_file = Some(None);
+                }
+                for rel in all_files {
                     if ui
-                        .selectable_label(self.table_file_filter.is_none(), "All files")
+                        .selectable_label(
+                            self.table_file_filter.as_ref() == Some(rel),
+                            rel.display().to_string(),
+                        )
                         .clicked()
                     {
-                        chosen_file = Some(None);
+                        chosen_file = Some(Some(rel.clone()));
                     }
-                    for rel in all_files {
-                        if ui
-                            .selectable_label(
-                                self.table_file_filter.as_ref() == Some(rel),
-                                rel.display().to_string(),
-                            )
-                            .clicked()
-                        {
-                            chosen_file = Some(Some(rel.clone()));
-                        }
-                    }
-                });
+                }
+            });
             if let Some(choice) = chosen_file {
                 self.table_file_filter = choice;
                 self.cancel_table_edit();
@@ -361,11 +359,7 @@ impl FluentEditorApp {
                     }
                     ui.separator();
                     if ui
-                        .add(
-                            egui::Button::new(semi("Show all languages", 13.0, ACCENT))
-                                .frame(false)
-                                .small(),
-                        )
+                        .add(ghost_button("Show all languages", ACCENT).small())
                         .clicked()
                     {
                         self.table_show_source = true;
@@ -404,19 +398,16 @@ impl FluentEditorApp {
                     ui.add_space(14.0);
                 }
                 let mut chosen_sort: Option<TableSort> = None;
-                ComboBox::from_id_salt("table_sort")
-                    .selected_text(self.table_sort.label())
-                    .width(168.0)
-                    .show_ui(ui, |ui| {
-                        for sort in SORTS {
-                            if ui
-                                .selectable_label(self.table_sort == sort, sort.label())
-                                .clicked()
-                            {
-                                chosen_sort = Some(sort);
-                            }
+                styled_combo("table_sort", self.table_sort.label(), 168.0).show_ui(ui, |ui| {
+                    for sort in SORTS {
+                        if ui
+                            .selectable_label(self.table_sort == sort, sort.label())
+                            .clicked()
+                        {
+                            chosen_sort = Some(sort);
                         }
-                    });
+                    }
+                });
                 if let Some(sort) = chosen_sort {
                     self.table_sort = sort;
                 }
@@ -696,20 +687,10 @@ impl FluentEditorApp {
             ui.label(semi(error.clone(), 12.0, MISSING));
         }
         ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(semi("Apply", 12.0, egui::Color32::WHITE))
-                        .fill(ACCENT)
-                        .small(),
-                )
-                .clicked()
-            {
+            if ui.add(primary_button("Apply").small()).clicked() {
                 apply_clicked = true;
             }
-            if ui
-                .add(egui::Button::new(semi("Cancel", 12.0, INK)).small())
-                .clicked()
-            {
+            if ui.add(secondary_button("Cancel").small()).clicked() {
                 cancel_clicked = true;
             }
         });
