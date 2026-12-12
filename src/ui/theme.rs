@@ -8,6 +8,8 @@ use eframe::egui::{
     TextStyle, Theme, Ui, Visuals, Window, pos2, vec2,
 };
 
+#[cfg(feature = "github")]
+use eframe::egui::ComboBox;
 use fluent_editor::catalog::{MessageStatus, Severity};
 use fluent_editor::project::TranslationStatus;
 
@@ -255,12 +257,49 @@ pub fn text_input(text: &mut String) -> TextEdit<'_> {
     TextEdit::singleline(text).frame(input_frame())
 }
 
+/// Bordered password input matching card inputs.
+#[cfg(feature = "github")]
+pub fn password_input(text: &mut String) -> TextEdit<'_> {
+    TextEdit::singleline(text)
+        .password(true)
+        .frame(input_frame())
+}
+
 fn input_frame() -> Frame {
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 7))
+}
+
+/// Combo box with the themed selected-text style and width.
+#[cfg(feature = "github")]
+pub fn styled_combo<'a>(id_salt: &'a str, selected: &'a str, width: f32) -> ComboBox<'a> {
+    ComboBox::from_id_salt(id_salt)
+        .selected_text(semi(selected.to_string(), 13.5, INK))
+        .width(width)
+}
+
+/// Small semibold ink label above/beside a form control.
+#[cfg(feature = "github")]
+pub fn field_label(ui: &mut Ui, label: &str) {
+    ui.label(semi(label, 12.5, INK));
+}
+
+/// Muted secondary text (hints, metadata lines).
+#[cfg(feature = "github")]
+pub fn muted_label(ui: &mut Ui, value: impl Into<String>) {
+    ui.label(text(value.into(), 12.5, MUTED));
+}
+
+/// Spinner + muted status line for background jobs.
+#[cfg(feature = "github")]
+pub fn job_row(ui: &mut Ui, label: &str) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(text(label, 12.5, MUTED));
+    });
 }
 
 /// Error text in the design system's red.

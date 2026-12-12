@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-use eframe::egui::{self, Context, RichText, TextEdit};
+use eframe::egui::{self, Context};
 
-use fluent_editor::github::auth::{CredentialSource, CredentialStore, KeyringStore, resolve_token};
+use fluent_editor::github::auth::{CredentialStore, KeyringStore, resolve_token};
 use fluent_editor::github::client::HttpTransport;
 use fluent_editor::github::config::{BranchMode, RemoteConfig, TargetMode, normalize_repo_dir};
 use fluent_editor::github::sync::{
@@ -21,7 +21,11 @@ use fluent_editor::github::sync::{
 use fluent_editor::project::atomic_write;
 
 use super::app::FluentEditorApp;
-use super::theme::{ACCENT, INK, MISSING, MUTED, semi, text};
+use super::theme::{
+    ACCENT, INK, MUTED, danger_button, dialog_window, error_label, field_label, ghost_button,
+    job_row, muted_label, password_input, primary_button, secondary_button, semi, styled_combo,
+    text, text_input,
+};
 
 struct Job {
     rx: Receiver<JobEvent>,
@@ -849,21 +853,19 @@ impl FluentEditorApp {
         ));
         if info.discovered.locales.len() > 1 {
             ui.horizontal(|ui| {
-                ui.label("Source language");
+                field_label(ui, "Source language");
                 let current = self
                     .github
                     .source_choice
                     .clone()
                     .unwrap_or_else(|| info.source_locale.clone());
-                egui::ComboBox::from_id_salt("gh_source_locale")
-                    .selected_text(current.clone())
-                    .show_ui(ui, |ui| {
-                        for locale in &info.discovered.locales {
-                            if ui.selectable_label(locale == &current, locale).clicked() {
-                                self.github.source_choice = Some(locale.clone());
-                            }
+                styled_combo("gh_source_locale", &current, 160.0).show_ui(ui, |ui| {
+                    for locale in &info.discovered.locales {
+                        if ui.selectable_label(locale == &current, locale).clicked() {
+                            self.github.source_choice = Some(locale.clone());
                         }
-                    });
+                    }
+                });
             });
         } else if let Some(locale) = info.discovered.locales.first() {
             ui.label(text(format!("Source language: {locale}"), 12.0, MUTED));
@@ -896,158 +898,134 @@ impl FluentEditorApp {
         let mut validate = false;
         let mut save = false;
         let mut disconnect = false;
-        egui::Window::new("Connect to GitHub")
-            .collapsible(false)
-            .resizable(false)
+        dialog_window("Connect to GitHub")
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_width(440.0);
-                ui.label(
-                    "Repository (owner/name or a github.com URL). The catalog layout \
-                     and source language are detected from the repository; both can \
-                     be overridden below.",
-                );
-                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("Owner");
-                    ui.add(TextEdit::singleline(&mut self.github.owner).desired_width(150.0));
-                    ui.label("Repo");
-                    ui.add(TextEdit::singleline(&mut self.github.repo).desired_width(150.0));
+                    field_label(ui, "Owner");
+                    ui.add(text_input(&mut self.github.owner).desired_width(150.0));
+                    field_label(ui, "Repo");
+                    ui.add(text_input(&mut self.github.repo).desired_width(150.0));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Directory in repo (blank = auto-detect)");
+                    field_label(ui, "Directory (blank = auto)");
                     ui.add(
-                        TextEdit::singleline(&mut self.github.directory)
-                            .hint_text("e.g. apps/web — blank to auto-detect")
-                            .desired_width(performance_width(ui)),
+                        text_input(&mut self.github.directory)
+                            .hint_text("e.g. apps/web")
+                            .desired_width(220.0),
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Base branch (blank = repository default)");
+                    field_label(ui, "Base branch (blank = default)");
                     ui.add(
-                        TextEdit::singleline(&mut self.github.base_branch)
+                        text_input(&mut self.github.base_branch)
                             .hint_text("main")
                             .desired_width(120.0),
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Branch");
-                    egui::ComboBox::from_id_salt("gh_branch_mode")
-                        .selected_text(if self.github.branch_mode_idx == 1 {
+                    field_label(ui, "Branch");
+                    styled_combo(
+                        "gh_branch_mode",
+                        if self.github.branch_mode_idx == 1 {
                             "Per language"
                         } else {
                             "Shared"
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.github.branch_mode_idx,
-                                0,
-                                "Shared branch",
-                            );
-                            ui.selectable_value(
-                                &mut self.github.branch_mode_idx,
-                                1,
-                                "Per-language branches",
-                            );
-                        });
+                        },
+                        170.0,
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.github.branch_mode_idx, 0, "Shared branch");
+                        ui.selectable_value(
+                            &mut self.github.branch_mode_idx,
+                            1,
+                            "Per-language branches",
+                        );
+                    });
                     let field = if self.github.branch_mode_idx == 1 {
                         &mut self.github.per_locale_prefix
                     } else {
                         &mut self.github.shared_branch
                     };
-                    ui.add(TextEdit::singleline(field).desired_width(180.0));
+                    ui.add(text_input(field).desired_width(180.0));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Push to");
-                    egui::ComboBox::from_id_salt("gh_target_mode")
-                        .selected_text(
-                            [
-                                "Auto-detect",
-                                "Upstream (maintainer)",
-                                "My fork (contributor)",
-                            ][self.github.target_mode_idx as usize],
-                        )
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.github.target_mode_idx, 0, "Auto-detect");
-                            ui.selectable_value(
-                                &mut self.github.target_mode_idx,
-                                1,
-                                "Upstream branch (maintainer)",
-                            );
-                            ui.selectable_value(
-                                &mut self.github.target_mode_idx,
-                                2,
-                                "My fork (contributor)",
-                            );
-                        });
+                    field_label(ui, "Push to");
+                    styled_combo(
+                        "gh_target_mode",
+                        [
+                            "Auto-detect",
+                            "Upstream (maintainer)",
+                            "My fork (contributor)",
+                        ][self.github.target_mode_idx as usize],
+                        210.0,
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.github.target_mode_idx, 0, "Auto-detect");
+                        ui.selectable_value(
+                            &mut self.github.target_mode_idx,
+                            1,
+                            "Upstream branch (maintainer)",
+                        );
+                        ui.selectable_value(
+                            &mut self.github.target_mode_idx,
+                            2,
+                            "My fork (contributor)",
+                        );
+                    });
                 });
                 ui.add_space(4.0);
-                ui.label(
-                    "Fine-grained token with Contents and Pull requests read/write \
-                     for this repository. Stored in your OS keychain; never in the project.",
+                muted_label(
+                    ui,
+                    "Needs Contents + Pull requests read/write for this repo.",
                 );
                 ui.horizontal(|ui| {
                     ui.add(
-                        TextEdit::singleline(&mut self.github.token)
-                            .password(true)
+                        password_input(&mut self.github.token)
                             .hint_text("github_pat_…")
                             .desired_width(280.0),
                     );
-                    if ui.button("Create token ↗").clicked() {
+                    if ui.add(ghost_button("Create token ↗", ACCENT)).clicked() {
                         open_external_url(ctx, TOKEN_URL);
                     }
                 });
-                ui.checkbox(
-                    &mut self.github.remember_token,
-                    "Remember token in OS keychain (otherwise this session only)",
-                );
+                ui.checkbox(&mut self.github.remember_token, "Remember in OS keychain");
                 if self.github.token.trim().is_empty() {
                     let source = credential_source_label(&self.github.token);
                     if source != "nowhere yet" {
-                        ui.label(text(format!("Using token from {source}."), 11.5, MUTED));
+                        muted_label(ui, format!("Using token from {source}."));
                     }
                 }
                 self.discovered_summary(ui);
                 if let Some(error) = &self.github.connect_error {
-                    ui.label(RichText::new(error.clone()).color(MISSING).size(12.0));
+                    error_label(ui, error.clone());
                 }
                 if let Some(job) = &self.github.job {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(text(job.label.clone(), 12.0, MUTED));
-                    });
+                    job_row(ui, &job.label.clone());
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let busy = self.github.job.is_some();
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Validate & discover").small())
+                        .add_enabled(!busy, secondary_button("Validate & discover"))
                         .clicked()
                     {
                         validate = true;
                     }
                     if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new("Save connection").small().fill(ACCENT),
-                        )
+                        .add_enabled(!busy, primary_button("Save connection"))
                         .clicked()
                     {
                         save = true;
                     }
-                    if ui.add(egui::Button::new("Cancel").small()).clicked() {
-                        self.github.show_connect = false;
-                    }
                     if self.github.config.is_some()
-                        && ui
-                            .add(egui::Button::new("Disconnect token").small())
-                            .clicked()
+                        && ui.add(danger_button("Disconnect token")).clicked()
                     {
                         disconnect = true;
                     }
                 });
-                let _ = CredentialSource::None;
             });
         if !open {
             self.github.show_connect = false;
@@ -1124,60 +1102,50 @@ impl FluentEditorApp {
         let mut validate = false;
         let mut import = false;
         let mut pick_destination = false;
-        egui::Window::new("Open from GitHub")
-            .collapsible(false)
-            .resizable(false)
+        dialog_window("Open from GitHub")
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_width(440.0);
-                ui.label(
-                    "Import the Fluent catalogs of a repository into a new local \
-                     folder. Only catalogs are downloaded — the rest of the \
-                     repository stays on GitHub, and nothing is pushed.",
-                );
-                ui.add_space(6.0);
+                muted_label(ui, "Creates a local folder with just this repo's catalogs.");
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label("Owner");
-                    ui.add(TextEdit::singleline(&mut self.github.owner).desired_width(150.0));
-                    ui.label("Repo");
-                    ui.add(TextEdit::singleline(&mut self.github.repo).desired_width(150.0));
+                    field_label(ui, "Owner");
+                    ui.add(text_input(&mut self.github.owner).desired_width(150.0));
+                    field_label(ui, "Repo");
+                    ui.add(text_input(&mut self.github.repo).desired_width(150.0));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Directory in repo (blank = auto-detect)");
+                    field_label(ui, "Directory (blank = auto)");
                     ui.add(
-                        TextEdit::singleline(&mut self.github.directory)
-                            .hint_text("e.g. apps/web — blank to auto-detect")
-                            .desired_width(performance_width(ui)),
+                        text_input(&mut self.github.directory)
+                            .hint_text("e.g. apps/web")
+                            .desired_width(220.0),
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Base branch (blank = repository default)");
+                    field_label(ui, "Base branch (blank = default)");
                     ui.add(
-                        TextEdit::singleline(&mut self.github.base_branch)
+                        text_input(&mut self.github.base_branch)
                             .hint_text("main")
                             .desired_width(120.0),
                     );
                 });
                 ui.horizontal(|ui| {
                     ui.add(
-                        TextEdit::singleline(&mut self.github.token)
-                            .password(true)
+                        password_input(&mut self.github.token)
                             .hint_text("github_pat_…")
                             .desired_width(280.0),
                     );
-                    if ui.button("Create token ↗").clicked() {
+                    if ui.add(ghost_button("Create token ↗", ACCENT)).clicked() {
                         open_external_url(ctx, TOKEN_URL);
                     }
                 });
-                ui.checkbox(
-                    &mut self.github.remember_token,
-                    "Remember token in OS keychain (otherwise this session only)",
-                );
+                ui.checkbox(&mut self.github.remember_token, "Remember in OS keychain");
                 if self.github.token.trim().is_empty() {
                     let source = credential_source_label(&self.github.token);
                     if source != "nowhere yet" {
-                        ui.label(text(format!("Using token from {source}."), 11.5, MUTED));
+                        muted_label(ui, format!("Using token from {source}."));
                     }
                 }
                 self.discovered_summary(ui);
@@ -1206,21 +1174,15 @@ impl FluentEditorApp {
                             ui.label(text("No destination folder chosen yet.", 12.0, MUTED));
                         }
                     }
-                    if ui
-                        .add(egui::Button::new("Choose folder…").small())
-                        .clicked()
-                    {
+                    if ui.add(secondary_button("Choose folder…")).clicked() {
                         pick_destination = true;
                     }
                 });
                 if let Some(error) = &self.github.connect_error {
-                    ui.label(RichText::new(error.clone()).color(MISSING).size(12.0));
+                    error_label(ui, error.clone());
                 }
                 if let Some(job) = &self.github.job {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(text(job.label.clone(), 12.0, MUTED));
-                    });
+                    job_row(ui, &job.label.clone());
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1228,7 +1190,7 @@ impl FluentEditorApp {
                     let validated = self.github.form_key() == self.github.connect_validated_key
                         && self.github.connect_info.is_some();
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Validate & discover").small())
+                        .add_enabled(!busy, secondary_button("Validate & discover"))
                         .clicked()
                     {
                         validate = true;
@@ -1236,14 +1198,11 @@ impl FluentEditorApp {
                     if ui
                         .add_enabled(
                             !busy && validated && self.github.import_parent.is_some(),
-                            egui::Button::new("Import catalogs").small().fill(ACCENT),
+                            primary_button("Import catalogs"),
                         )
                         .clicked()
                     {
                         import = true;
-                    }
-                    if ui.add(egui::Button::new("Cancel").small()).clicked() {
-                        self.github.show_import = false;
                     }
                 });
             });
@@ -1272,8 +1231,7 @@ impl FluentEditorApp {
         let mut open = true;
         let mut refresh = false;
         let mut execute = false;
-        egui::Window::new("GitHub sync")
-            .collapsible(false)
+        dialog_window("GitHub sync")
             .resizable(true)
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1281,7 +1239,7 @@ impl FluentEditorApp {
                 ui.set_min_width(460.0);
                 ui.set_max_width(560.0);
                 if let Some(error) = &self.github.sync_error {
-                    ui.label(RichText::new(error.clone()).color(MISSING).size(12.5));
+                    error_label(ui, error.clone());
                     ui.add_space(4.0);
                 }
                 let Some(preview) = self.github.preview.clone() else {
@@ -1291,17 +1249,10 @@ impl FluentEditorApp {
                             ui.label(text(job.label.clone(), 12.5, MUTED));
                         });
                     } else if self.project_dirty_for_sync() {
-                        ui.label(text(
-                            "Save all files first, then refresh the preview.",
-                            12.5,
-                            MUTED,
-                        ));
+                        error_label(ui, "Save all files first, then refresh the preview.");
                     } else {
                         ui.label(text("No preview yet.", 12.5, MUTED));
-                        if ui
-                            .add(egui::Button::new("Refresh preview").small().fill(ACCENT))
-                            .clicked()
-                        {
+                        if ui.add(primary_button("Refresh preview")).clicked() {
                             refresh = true;
                         }
                     }
@@ -1332,11 +1283,7 @@ impl FluentEditorApp {
                 ));
                 ui.label(text(preview.policy.describe(), 12.0, MUTED));
                 if self.project_dirty_for_sync() {
-                    ui.label(
-                        RichText::new("Save all files first, then sync.")
-                            .color(MISSING)
-                            .size(12.0),
-                    );
+                    error_label(ui, "Save all files first, then sync.");
                 }
                 ui.add_space(4.0);
                 if preview.uploads.is_empty()
@@ -1371,13 +1318,9 @@ impl FluentEditorApp {
                 }
                 if !preview.conflicts.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} conflict(s) — sync is blocked:",
-                            preview.conflicts.len()
-                        ))
-                        .color(MISSING)
-                        .size(12.5),
+                    error_label(
+                        ui,
+                        format!("{} conflict(s) — sync is blocked:", preview.conflicts.len()),
                     );
                     for conflict in preview.conflicts.iter().take(12) {
                         let where_ = match (&conflict.entry_key, &conflict.part) {
@@ -1385,36 +1328,22 @@ impl FluentEditorApp {
                             (Some(key), None) => format!(" {key}"),
                             _ => String::new(),
                         };
-                        ui.label(text(
+                        error_label(
+                            ui,
                             format!("{} — {}{}", conflict.repo_path, where_, conflict.message),
-                            12.0,
-                            MISSING,
-                        ));
+                        );
                     }
                     if preview.conflicts.len() > 12 {
-                        ui.label(text(
-                            format!("…and {} more.", preview.conflicts.len() - 12),
-                            12.0,
-                            MISSING,
-                        ));
+                        error_label(ui, format!("…and {} more.", preview.conflicts.len() - 12));
                     }
                 }
                 if let Some(rate) = &preview.rate_limit {
-                    ui.label(text(
-                        format!(
-                            "GitHub API requests remaining this hour: {}",
-                            rate.remaining
-                        ),
-                        11.5,
-                        MUTED,
-                    ));
+                    muted_label(ui, format!("API requests left: {}", rate.remaining));
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("Commit message");
-                    ui.add(
-                        TextEdit::singleline(&mut self.github.commit_message).desired_width(320.0),
-                    );
+                    field_label(ui, "Commit message");
+                    ui.add(text_input(&mut self.github.commit_message).desired_width(320.0));
                 });
                 let base = preview.config.base_branch.clone().unwrap_or_default();
                 if preview.branch != base {
@@ -1426,10 +1355,7 @@ impl FluentEditorApp {
                     });
                 }
                 if let Some(job) = &self.github.job {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(text(job.label.clone(), 12.0, MUTED));
-                    });
+                    job_row(ui, &job.label.clone());
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1437,22 +1363,16 @@ impl FluentEditorApp {
                     let can_execute =
                         !busy && preview.conflicts.is_empty() && !self.project_dirty_for_sync();
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Refresh preview").small())
+                        .add_enabled(!busy, secondary_button("Refresh preview"))
                         .clicked()
                     {
                         refresh = true;
                     }
                     if ui
-                        .add_enabled(
-                            can_execute,
-                            egui::Button::new("Sync now").small().fill(ACCENT),
-                        )
+                        .add_enabled(can_execute, primary_button("Sync now"))
                         .clicked()
                     {
                         execute = true;
-                    }
-                    if ui.add(egui::Button::new("Close").small()).clicked() {
-                        self.github.show_sync = false;
                     }
                 });
             });
@@ -1480,20 +1400,16 @@ fn credential_source_label(form_token: &str) -> &'static str {
     }
 }
 
-fn performance_width(ui: &egui::Ui) -> f32 {
-    (ui.available_width() - 190.0).clamp(120.0, 240.0)
-}
-
 fn preview_group(ui: &mut egui::Ui, title: &str, paths: &[String]) {
     if paths.is_empty() {
         return;
     }
     ui.label(semi(format!("{title} ({})", paths.len()), 12.5, INK));
     for path in paths.iter().take(8) {
-        ui.label(text(path.clone(), 12.0, MUTED));
+        muted_label(ui, path.clone());
     }
     if paths.len() > 8 {
-        ui.label(text(format!("…and {} more", paths.len() - 8), 12.0, MUTED));
+        muted_label(ui, format!("…and {} more", paths.len() - 8));
     }
 }
 
