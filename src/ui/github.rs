@@ -207,6 +207,24 @@ impl GithubUiState {
         Ok(config)
     }
 
+    /// Move a freshly validated form token into secure storage:
+    /// OS keychain when "remember" is checked (falling back to a
+    /// session-only copy if the keychain is unavailable), else
+    /// session-only. The form field is cleared either way, so the
+    /// token survives restarts without a second Save click.
+    fn persist_token_field(&mut self, store: &dyn CredentialStore) {
+        let token = self.token.trim().to_string();
+        if token.is_empty() {
+            return;
+        }
+        if self.remember_token && store.set(&token).is_ok() {
+            self.session_token = None;
+        } else {
+            self.session_token = Some(token);
+        }
+        self.token.clear();
+    }
+
     fn resolved_token(&self) -> Option<String> {
         let session = if !self.token.trim().is_empty() {
             Some(self.token.as_str())
@@ -422,16 +440,7 @@ fn write_import(target: &Path, outcome: &ImportOutcome) -> Result<(), String> {
 /// Persist a just-used import token like the Connect dialog does:
 /// keychain when remembered, otherwise session-only.
 fn remember_import_token(app: &mut FluentEditorApp) {
-    let token = app.github.token.trim().to_string();
-    if token.is_empty() {
-        return;
-    }
-    if app.github.remember_token && KeyringStore.set(&token).is_ok() {
-        app.github.session_token = None;
-    } else {
-        app.github.session_token = Some(token);
-    }
-    app.github.token.clear();
+    app.github.persist_token_field(&KeyringStore);
 }
 
 impl FluentEditorApp {
@@ -454,6 +463,10 @@ impl FluentEditorApp {
         self.github.job = None;
         match event {
             JobEvent::Connect(Ok(info)) => {
+                // A validated token is credentials for future
+                // sessions too — store it now (keychain/session),
+                // not only when the dialog is confirmed with Save.
+                self.github.persist_token_field(&KeyringStore);
                 self.github.source_choice = Some(info.source_locale.clone());
                 self.github.connect_validated_key = self.github.form_key();
                 self.github.connect_info = Some(info);
@@ -576,7 +589,10 @@ impl FluentEditorApp {
         }
         let root = project.root().to_path_buf();
         // Persist the (possibly updated) connection config layout.
-        let _ = fluent_editor::github::config::save_config(&root, &outcome.preview.config);
+        let config_warning =
+            fluent_editor::github::config::save_config(&root, &outcome.preview.config)
+                .err()
+                .map(|e| e.to_string());
         self.github.config = Some(outcome.preview.config.clone());
 
         let mut write_error: Option<String> = None;
@@ -611,7 +627,12 @@ impl FluentEditorApp {
                 files: outcome.new_files.clone(),
             },
         );
-        let _ = fluent_editor::github::state::save_state(&root, &state);
+        if let Err(e) = fluent_editor::github::state::save_state(&root, &state) {
+            self.github.fail_sync(format!(
+                "Synced, but local sync state could not be saved ({e}). Reload the project; the next sync will re-check."
+            ));
+            return;
+        }
 
         let mut summary = format!(
             "Synced: {} uploaded, {} downloaded.",
@@ -630,6 +651,11 @@ impl FluentEditorApp {
             // state (including the notice) — restore the result
             // afterwards so a successful sync is never silent.
             self.reload_now();
+        }
+        if let Some(warning) = config_warning {
+            summary.push_str(&format!(
+                " Connection settings could not be saved locally: {warning}"
+            ));
         }
         self.github.set_notice(summary, false);
         self.github.pr_url = pr_url;
@@ -1517,6 +1543,30 @@ mod tests {
         // A second import into the same (now non-empty) folder refuses.
         assert!(write_import(&target, &outcome).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validated_token_persists_to_keychain_or_session() {
+        use fluent_editor::github::auth::MemoryStore;
+        let store = MemoryStore::new();
+        let mut remembered = GithubUiState::new();
+        remembered.token = "  tok-123  ".into();
+        remembered.remember_token = true;
+        remembered.persist_token_field(&store);
+        assert!(
+            remembered.token.is_empty(),
+            "field is cleared after storing"
+        );
+        assert_eq!(store.get().as_deref(), Some("tok-123"));
+        assert_eq!(remembered.session_token, None);
+
+        let session_only = MemoryStore::new();
+        let mut session = GithubUiState::new();
+        session.token = "tok-xyz".into();
+        session.remember_token = false;
+        session.persist_token_field(&session_only);
+        assert_eq!(session_only.get(), None);
+        assert_eq!(session.session_token.as_deref(), Some("tok-xyz"));
     }
 
     #[test]

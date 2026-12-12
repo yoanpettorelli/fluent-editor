@@ -1156,3 +1156,68 @@ fn target_mode_override_forces_fork_for_maintainers() {
     let preview = preview_sync(&transport, &req).unwrap();
     assert_eq!(preview.target.kind, TargetKind::Fork);
 }
+
+#[test]
+fn connection_config_and_sync_state_restore_on_reopen() {
+    use fluent_editor::github::config::{load_config, save_config};
+    use fluent_editor::github::state::{BranchState, SyncState, load_state, save_state};
+    use fluent_editor::project::Project;
+
+    let root =
+        std::env::temp_dir().join(format!("fluent-editor-restore-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for locale in ["en-US", "fr"] {
+        let dir = root.join("locales").join(locale);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.ftl"), "hello = Hello\n").unwrap();
+    }
+
+    let mut config = RemoteConfig::new("acme", "app");
+    config.directory = Some("apps/web".into());
+    config.locales_root_rel = Some("locales".into());
+    config.source_locale = Some("fr".into());
+    config.branch_mode = BranchMode::PerLocale {
+        prefix: "fluent-editor/".into(),
+    };
+    save_config(&root, &config).unwrap();
+
+    let mut state = SyncState::new();
+    state.branches.insert(
+        "fluent-editor/fr".into(),
+        BranchState {
+            last_synced_commit: "abc123".into(),
+            files: BTreeMap::from([("apps/web/locales/fr/app.ftl".into(), "def456".into())]),
+        },
+    );
+    save_state(&root, &state).unwrap();
+
+    // The persisted JSON contains connection settings and state —
+    // and never anything resembling a token.
+    let config_text = std::fs::read_to_string(root.join(".fluent-editor/github.json")).unwrap();
+    assert!(config_text.contains("\"owner\": \"acme\""), "{config_text}");
+    assert!(!config_text.contains("github_pat"), "{config_text}");
+    assert!(!config_text.contains("token"), "{config_text}");
+
+    // Reopening the project (fresh loads, as after a restart)
+    // restores both.
+    let _project = Project::open(&root).unwrap();
+    let restored = load_config(&root).expect("config restored");
+    assert_eq!(restored.owner, "acme");
+    assert_eq!(restored.repo, "app");
+    assert_eq!(restored.directory.as_deref(), Some("apps/web"));
+    assert_eq!(restored.source_locale.as_deref(), Some("fr"));
+    assert_eq!(restored.branch_for(Some("fr")).unwrap(), "fluent-editor/fr");
+    let restored_state = load_state(&root);
+    assert_eq!(
+        restored_state
+            .branch("fluent-editor/fr")
+            .unwrap()
+            .last_synced_commit,
+        "abc123"
+    );
+    assert_eq!(
+        restored_state.branch("fluent-editor/fr").unwrap().files["apps/web/locales/fr/app.ftl"],
+        "def456"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
