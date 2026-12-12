@@ -593,17 +593,33 @@ pub fn ensure_contained(base: &Path, path: &Path) -> Result<(), ProjectError> {
     }) {
         return Err(outside(path));
     }
-    let canon_base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
-    let mut ancestor = Some(path);
-    while let Some(p) = ancestor {
-        if p.exists() {
-            let canon = fs::canonicalize(p).map_err(|e| io_err(p, &e))?;
-            if !canon.starts_with(&canon_base) {
-                return Err(outside(path));
+    // Resolve symlinks in the deepest existing ancestor, then re-append
+    // the not-yet-existing tail lexically — for both sides, so a base
+    // that does not exist yet (fresh import target) resolves through
+    // the same canonical ancestor as the destination.
+    fn resolve(p: &Path) -> PathBuf {
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur: &Path = p;
+        loop {
+            if let Ok(canon) = fs::canonicalize(cur) {
+                let mut out = canon;
+                for part in suffix.iter().rev() {
+                    out.push(part);
+                }
+                return out;
             }
-            break;
+            match (cur.parent(), cur.file_name()) {
+                (Some(parent), Some(name)) => {
+                    suffix.push(name.to_os_string());
+                    cur = parent;
+                }
+                _ => return p.to_path_buf(),
+            }
         }
-        ancestor = p.parent();
+    }
+    let canon_base = resolve(base);
+    if !resolve(path).starts_with(&canon_base) {
+        return Err(outside(path));
     }
     Ok(())
 }
@@ -1131,26 +1147,20 @@ impl Project {
                 && file.existed_on_disk
                 && let Some(expected) = file.on_disk_hash
             {
-                let current = fs::read_to_string(path).map_err(|e| io_err(path, &e))?;
-                if hash_text(&current) != expected {
-                    return Err(ProjectError::Conflict(path.clone()));
-                }
-                out.push(LocalSyncFile {
-                    relative_path: rel,
-                    text: current,
-                });
-                continue;
-            }
-            let text = fs::read_to_string(path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::InvalidData {
-                    ProjectError::Io {
-                        path: path.clone(),
-                        message: format!("file is not valid UTF-8 ({e})"),
+                // Capped read: a file grown externally past the intake
+                // limit reports as a conflict, never an unbounded read.
+                match read_catalog_text(path) {
+                    Ok(current) if hash_text(&current) == expected => {
+                        out.push(LocalSyncFile {
+                            relative_path: rel,
+                            text: current,
+                        });
+                        continue;
                     }
-                } else {
-                    io_err(path, &e)
+                    _ => return Err(ProjectError::Conflict(path.clone())),
                 }
-            })?;
+            }
+            let text = read_catalog_text(path)?;
             out.push(LocalSyncFile {
                 relative_path: rel,
                 text,
