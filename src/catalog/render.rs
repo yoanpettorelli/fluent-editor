@@ -17,7 +17,7 @@ use std::fmt;
 use fluent_syntax::ast;
 
 use crate::catalog::model::{
-    CatalogFile, EntryKey, entry_key, entry_parts, pattern_to_text, serialize_entry,
+    CatalogFile, EntryKey, entry_comment, entry_key, entry_parts, pattern_to_text, serialize_entry,
 };
 
 #[derive(Debug)]
@@ -43,13 +43,23 @@ impl std::error::Error for RenderError {}
 
 /// Render `file` to the exact text that should be written to disk.
 pub fn render_file(file: &CatalogFile) -> Result<String, RenderError> {
-    if !file.existed_on_disk || (file.original_text.is_empty() && file.loaded_keys().is_empty()) {
-        // New file (or a previously empty one): serialize the whole AST.
+    let text = if file.original_text.is_empty() {
+        // Brand-new file (or a previously empty one): serialize the AST.
+        // Scaffolded files carry the source text as their substrate, so
+        // they take the surgical path and keep Junk/comments verbatim.
         let text = fluent_syntax::serializer::serialize(&file.resource);
         verify(file, &text)?;
-        return Ok(text);
-    }
-    render_surgical(file)
+        text
+    } else {
+        render_surgical(file)?
+    };
+    // The BOM is stripped from the working text (the segmenter cannot
+    // see it) but preserved in the written file.
+    Ok(if file.had_bom && !text.starts_with('\u{feff}') {
+        format!("\u{feff}{text}")
+    } else {
+        text
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -132,10 +142,14 @@ fn brace_delta(line: &str, depth_before: i32) -> i32 {
     delta
 }
 
-fn segment_text(text: &str, newline: &str) -> (Vec<String>, bool) {
-    let ends_with_newline = text.ends_with(newline);
+fn segment_text(text: &str) -> (Vec<String>, bool) {
+    // Always split on '\n' (stripping a trailing '\r' per line): picking
+    // one separator for the whole file embedded lone-LF lines inside
+    // "lines" of mixed-ending files and misaligned every edit there.
+    // The output newline style is chosen separately by majority vote.
+    let ends_with_newline = text.ends_with('\n');
     let mut lines: Vec<String> = text
-        .split(newline)
+        .split('\n')
         .map(|l| l.trim_end_matches('\r').to_string())
         .collect();
     if ends_with_newline {
@@ -144,10 +158,35 @@ fn segment_text(text: &str, newline: &str) -> (Vec<String>, bool) {
     (lines, ends_with_newline)
 }
 
+/// Majority line ending of `text` (`\r\n` only if CRLF is at least half).
+fn dominant_newline(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lone_lf = text.matches('\n').count() - crlf;
+    if crlf > 0 && crlf >= lone_lf {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
 fn segment_lines(lines: &[String]) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut i = 0;
     let n = lines.len();
+    // First non-blank line at or after each index, computed once: the
+    // blank-run lookahead inside entries is then O(1) per blank line
+    // instead of rescanning the rest of the run for every one (O(k²)).
+    let next_nonblank: Vec<usize> = {
+        let mut v = vec![n; n + 1];
+        let mut next = n;
+        for idx in (0..n).rev() {
+            if !is_blank(&lines[idx]) {
+                next = idx;
+            }
+            v[idx] = next;
+        }
+        v
+    };
     while i < n {
         let line = &lines[i];
         if is_blank(line) {
@@ -167,10 +206,7 @@ fn segment_lines(lines: &[String]) -> Vec<Segment> {
                 if is_blank(next) {
                     // A blank line belongs to the pattern only if the
                     // pattern continues (indented line or open select).
-                    let mut j = i + 1;
-                    while j < n && is_blank(&lines[j]) {
-                        j += 1;
-                    }
+                    let j = next_nonblank[i];
                     let continues = j < n
                         && (is_indented(&lines[j])
                             || (depth > 0 && is_select_variant_or_close(&lines[j])));
@@ -201,37 +237,51 @@ fn segment_lines(lines: &[String]) -> Vec<Segment> {
 }
 
 /// Lines of `text` that lie outside any entry segment (blank lines,
-/// comments, junk, headers), in order. Used by GitHub sync's
-/// three-way merge guard: when both sides changed these lines
-/// differently, merging entry contents onto one substrate could
-/// silently drop the other side's formatting.
+/// standalone comments, junk, headers), in order — excluding the
+/// comment lines attached to an entry, which the merge handles
+/// per-entry. Used by GitHub sync's three-way merge guard: merging
+/// entry contents onto one substrate must never silently drop the
+/// other side's non-entry lines.
 #[cfg(feature = "github")]
 pub(crate) fn raw_lines_outside_entries(text: &str) -> Vec<String> {
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let (lines, _) = segment_text(text, newline);
+    let (lines, _) = segment_text(text);
     let segments = segment_lines(&lines);
-    let mut in_entry = vec![false; lines.len()];
-    for segment in &segments {
+    let mut excluded = vec![false; lines.len()];
+    for (idx, segment) in segments.iter().enumerate() {
         if let Segment::Entry { start, end, .. } = segment {
-            for flag in in_entry.iter_mut().take(*end).skip(*start) {
+            for flag in excluded.iter_mut().take(*end).skip(*start) {
                 *flag = true;
+            }
+            // Attached comment lines: contiguous Raw segments directly
+            // above the entry whose lines all start with '#'.
+            let mut cur = idx;
+            let mut cur_start = *start;
+            while cur > 0 {
+                match &segments[cur - 1] {
+                    Segment::Raw { start: s, end: e }
+                        if *e == cur_start && lines[*s..*e].iter().all(|l| l.starts_with('#')) =>
+                    {
+                        for flag in excluded.iter_mut().take(*e).skip(*s) {
+                            *flag = true;
+                        }
+                        cur_start = *s;
+                        cur -= 1;
+                    }
+                    _ => break,
+                }
             }
         }
     }
     lines
         .into_iter()
-        .zip(in_entry)
+        .zip(excluded)
         .filter_map(|(line, inside)| if inside { None } else { Some(line) })
         .collect()
 }
 
 fn render_surgical(file: &CatalogFile) -> Result<String, RenderError> {
-    let newline = if file.original_text.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let (lines, ends_with_newline) = segment_text(&file.original_text, newline);
+    let newline = dominant_newline(&file.original_text);
+    let (lines, ends_with_newline) = segment_text(&file.original_text);
     let segments = segment_lines(&lines);
 
     let segment_keys: Vec<EntryKey> = segments
@@ -306,6 +356,91 @@ fn render_surgical(file: &CatalogFile) -> Result<String, RenderError> {
     }
 
     let modified = file.modified_keys();
+
+    // Comment handling for modified entries. The surgical path normally
+    // copies the original comment lines verbatim (serialize_entry strips
+    // the AST comment), which is correct while the AST comment is the
+    // loaded one. When it changed (three-way merge), replace the
+    // attached raw comment lines with the AST comment instead — and let
+    // verification (below) confirm the result. For a deleted entry whose
+    // comment would otherwise merge into the next entry's comment, emit
+    // a blank line so the orphaned comment stays a standalone comment.
+    let mut comment_replacements: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut suppressed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut detach_orphans: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    {
+        let mut occurrence: HashMap<EntryKey, usize> = HashMap::new();
+        for (index, segment) in segments.iter().enumerate() {
+            let Segment::Entry { start, key, .. } = segment else {
+                continue;
+            };
+            let occ = occurrence.entry(key.clone()).or_default();
+            let occ_val = *occ;
+            *occ += 1;
+            if !modified.contains(key) {
+                continue;
+            }
+            // Contiguous raw comment segments immediately above the entry.
+            let mut comment_start = index;
+            let mut cur_start = *start;
+            while comment_start > 0 {
+                match &segments[comment_start - 1] {
+                    Segment::Raw { start: s, end: e }
+                        if *e == cur_start && lines[*s..*e].iter().all(|l| l.starts_with('#')) =>
+                    {
+                        comment_start -= 1;
+                        cur_start = *s;
+                    }
+                    _ => break,
+                }
+            }
+            let has_comment = comment_start < index;
+            match file.get_entry(key) {
+                Some(entry) => {
+                    let ast_comment = entry_comment(entry);
+                    let loaded = file.loaded_comment_at(key, occ_val).unwrap_or(None);
+                    if ast_comment != loaded {
+                        let repl: Vec<String> = ast_comment
+                            .as_deref()
+                            .map(|c| {
+                                c.lines()
+                                    .map(|l| {
+                                        if l.is_empty() {
+                                            "#".to_string()
+                                        } else {
+                                            format!("# {l}")
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let emit_at = if has_comment {
+                            for j in comment_start..index {
+                                suppressed.insert(j);
+                            }
+                            comment_start
+                        } else {
+                            index
+                        };
+                        comment_replacements
+                            .entry(emit_at)
+                            .or_default()
+                            .extend(repl);
+                    }
+                }
+                None => {
+                    // Deleted entry: detach its orphaned comment from
+                    // whatever follows when no blank line does it already.
+                    let next_is_blank =
+                        matches!(segments.get(index + 1), Some(Segment::Blank { .. }));
+                    if has_comment && segments.get(index + 1).is_some() && !next_is_blank {
+                        detach_orphans.insert(index);
+                    }
+                }
+            }
+        }
+    }
+
     let mut out: Vec<String> = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         if let Some(blocks) = insertions.get(&index) {
@@ -315,11 +450,21 @@ fn render_surgical(file: &CatalogFile) -> Result<String, RenderError> {
                 out.push(String::new());
             }
         }
+        if let Some(repl) = comment_replacements.get(&index) {
+            out.extend(repl.iter().cloned());
+        }
+        if suppressed.contains(&index) {
+            continue;
+        }
         match segment {
             Segment::Entry { start, end, key } => {
                 if modified.contains(key) {
                     if let Some(entry) = file.get_entry(key) {
                         out.extend(serialize_entry(entry, false));
+                    } else if detach_orphans.contains(&index) {
+                        // Keep the deleted entry's comment standalone
+                        // instead of letting it attach to the next entry.
+                        out.push(String::new());
                     }
                     // Entry deleted: emit nothing (its comments stay).
                 } else {
@@ -422,6 +567,26 @@ fn verify(file: &CatalogFile, rendered: &str) -> Result<(), RenderError> {
     if expected_junk != rendered_junk {
         return Err(RenderError::VerificationFailed(format!(
             "{}: invalid sections of the file would be lost during rendering",
+            file.path.display()
+        )));
+    }
+
+    // Entry comments (content and attachment): without this, a changed
+    // comment could silently vanish (merge) or a deleted entry's comment
+    // could silently migrate onto the next entry.
+    let expected_comments: Vec<Option<String>> = file
+        .entries()
+        .iter()
+        .map(|e| entry_comment(e.entry))
+        .collect();
+    let rendered_comments: Vec<Option<String>> = resource
+        .body
+        .iter()
+        .filter_map(|e| entry_key(e).map(|_| entry_comment(e)))
+        .collect();
+    if expected_comments != rendered_comments {
+        return Err(RenderError::VerificationFailed(format!(
+            "{}: entry comments would change during rendering",
             file.path.display()
         )));
     }
@@ -579,6 +744,70 @@ mod tests {
             "{rendered:?}"
         );
         assert!(rendered.contains("hello = Salut"), "{rendered:?}");
+    }
+
+    #[test]
+    fn bom_is_preserved_and_saved_text_hashes_match_disk() {
+        let source = parse("hello = Hello\nbye = Bye\n");
+        let raw = "\u{feff}hello = Bonjour\nbye = Au revoir\n";
+        let mut file = parse(raw);
+        // The load-time hash covers the raw bytes (BOM included), which
+        // is what save re-reads from disk — stripped hashing used to
+        // make every BOM file a permanent false conflict.
+        assert_eq!(file.on_disk_hash, Some(crate::catalog::hash_text(raw)));
+        set(&mut file, &source, "hello", "Salut");
+        let rendered = render_file(&file).unwrap();
+        assert!(rendered.starts_with('\u{feff}'), "{rendered:?}");
+        assert!(rendered.contains("hello = Salut"), "{rendered:?}");
+    }
+
+    #[test]
+    fn mixed_line_endings_do_not_misalign() {
+        let source = parse("a = A\nb = B\n");
+        let mut file = parse("a = Uno\r\nb = Dos\n");
+        set(&mut file, &source, "a", "One");
+        let rendered = render_file(&file).unwrap();
+        assert!(rendered.contains("a = One"), "{rendered:?}");
+        assert!(rendered.contains("b = Dos"), "{rendered:?}");
+    }
+
+    #[test]
+    fn deleted_entry_comment_is_not_reattached_to_next_entry() {
+        let source = parse("hello = Hello\nbye = Bye\n");
+        let mut file = parse("# Greeting\nhello = Bonjour\n# Farewell\nbye = Au revoir\n");
+        set(&mut file, &source, "hello", "");
+        let rendered = render_file(&file).unwrap();
+        assert!(rendered.contains("# Greeting"), "{rendered:?}");
+        let (resource, _) = crate::catalog::model::parse_ftl(&rendered);
+        let bye = resource
+            .body
+            .iter()
+            .find(|e| crate::catalog::model::entry_key(e) == Some(EntryKey::message("bye")))
+            .unwrap();
+        assert_eq!(
+            crate::catalog::model::entry_comment(bye).as_deref(),
+            Some("Farewell"),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn changed_ast_comment_is_spliced_in() {
+        let source = parse("hello = Hello\n");
+        let mut file = parse("# Old comment\nhello = Bonjour\n");
+        let key = EntryKey::message("hello");
+        for entry in &mut file.resource.body {
+            if let fluent_syntax::ast::Entry::Message(m) = entry {
+                m.comment = Some(fluent_syntax::ast::Comment {
+                    content: vec!["New comment".to_string()],
+                });
+            }
+        }
+        file.note_entry_comment_changed(&key);
+        let rendered = render_file(&file).unwrap();
+        assert!(rendered.contains("# New comment"), "{rendered:?}");
+        assert!(!rendered.contains("# Old"), "{rendered:?}");
+        let _ = source;
     }
 
     #[test]

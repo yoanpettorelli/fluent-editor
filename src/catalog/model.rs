@@ -16,7 +16,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use fluent_syntax::{ast, serializer};
@@ -120,6 +119,17 @@ pub struct EntryRef<'a> {
     pub entry: &'a AstEntry,
 }
 
+/// Whether `entry` is the message/term `key`, without allocating an
+/// `EntryKey` (callers scan whole files per entry; cloning the id string
+/// per candidate made that needlessly expensive).
+fn entry_matches_key(entry: &AstEntry, key: &EntryKey) -> bool {
+    match (entry, key.kind) {
+        (ast::Entry::Message(m), EntryKind::Message) => m.id.name == key.id,
+        (ast::Entry::Term(t), EntryKind::Term) => t.id.name == key.id,
+        _ => false,
+    }
+}
+
 /// Key of a message/term entry, or `None` for comments and junk.
 pub fn entry_key(entry: &AstEntry) -> Option<EntryKey> {
     match entry {
@@ -175,10 +185,43 @@ pub fn entry_all_empty(entry: &AstEntry) -> bool {
 }
 
 /// Hash of file contents used for external-modification conflict detection.
+/// Uses the stable FNV-1a hash (never `DefaultHasher`, whose output std
+/// does not guarantee across versions) so the contract is explicit.
 pub fn hash_text(text: &str) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
+    crate::metadata::stable_hash(text)
+}
+
+/// Maximum placeable/select nesting accepted anywhere. Recursive parsing,
+/// validation, serialization, and AST drop all recurse over pattern
+/// nesting, so deeper input is rejected before it reaches them (a stack
+/// overflow there is an uncatchable process abort, not a panic).
+pub(crate) const MAX_PATTERN_DEPTH: usize = 128;
+
+/// Deepest `{`/`}` nesting in `text`, ignoring braces inside string
+/// literals within placeables. Approximate by design: it only has to
+/// bound recursion before the real parser runs.
+pub(crate) fn max_brace_depth(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut max = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_string => escaped = true,
+            '"' if depth > 0 => in_string = !in_string,
+            '{' if !in_string => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            '}' if !in_string => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
 }
 
 /// True when the error position is the 4th `#` of a `####` resource-comment
@@ -214,20 +257,59 @@ fn resource_comment_lines(content: &str) -> Option<Vec<String>> {
 /// Parse FTL text, normalizing `####` resource headers (see above) into
 /// `ResourceComment` entries and dropping their spurious diagnostics.
 pub(crate) fn parse_ftl(text: &str) -> (AstResource, Vec<ParseDiagnostic>) {
+    if max_brace_depth(text) > MAX_PATTERN_DEPTH {
+        // Fail closed without recursing: keep the whole text as Junk so
+        // surgical rendering still preserves it byte-for-byte.
+        return (
+            AstResource {
+                body: vec![ast::Entry::Junk {
+                    content: text.to_string(),
+                }],
+            },
+            vec![ParseDiagnostic {
+                message: format!(
+                    "pattern nesting exceeds {MAX_PATTERN_DEPTH} levels; file treated as invalid"
+                ),
+                line: 1,
+                column: 1,
+            }],
+        );
+    }
     let (mut resource, raw_errors) = match fluent_syntax::parser::parse(text.to_string()) {
         Ok(resource) => (resource, Vec::new()),
         Err(pair) => pair,
     };
+    // Line-start offsets computed once; the column counter advances
+    // incrementally between errors (errors arrive in file order), so
+    // diagnostics stay O(n) instead of O(errors × filesize).
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
     let mut errors = Vec::new();
+    let mut cache_pos = 0usize;
+    let mut cache_col = 1usize;
     for e in &raw_errors {
         if is_resource_comment_error(text, e.pos.start) {
             continue;
         }
-        let (line, column) = line_col(text, e.pos.start);
+        let pos = e.pos.start.min(text.len());
+        let line_idx = match line_starts.binary_search(&pos) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = line_starts[line_idx];
+        if pos < cache_pos || line_start > cache_pos {
+            cache_pos = line_start;
+            cache_col = 1;
+        }
+        if let Some(slice) = text.get(cache_pos..pos) {
+            cache_col += slice.chars().count();
+            cache_pos = pos;
+        }
         errors.push(ParseDiagnostic {
             message: e.kind.to_string(),
-            line,
-            column,
+            line: line_idx + 1,
+            column: cache_col,
         });
     }
     for entry in &mut resource.body {
@@ -238,17 +320,6 @@ pub(crate) fn parse_ftl(text: &str) -> (AstResource, Vec<ParseDiagnostic>) {
         }
     }
     (resource, errors)
-}
-
-fn line_col(text: &str, byte_pos: usize) -> (usize, usize) {
-    let pos = byte_pos.min(text.len());
-    let prefix = text.get(..pos).unwrap_or(text);
-    let line = prefix.matches('\n').count() + 1;
-    let column = prefix
-        .rsplit('\n')
-        .next()
-        .map_or(1, |l| l.chars().count() + 1);
-    (line, column)
 }
 
 /// Render a pattern as editable source text (the form shown in the editor).
@@ -302,6 +373,11 @@ pub fn text_to_pattern(text: &str) -> Result<AstPattern, String> {
             elements: Vec::new(),
         });
     }
+    if max_brace_depth(text) > MAX_PATTERN_DEPTH {
+        return Err(format!(
+            "pattern nesting exceeds {MAX_PATTERN_DEPTH} levels"
+        ));
+    }
     let mut source = String::from(WRAP_ID);
     source.push_str(" = ");
     for (index, line) in text.lines().enumerate() {
@@ -312,11 +388,22 @@ pub fn text_to_pattern(text: &str) -> Result<AstPattern, String> {
         source.push('\n');
     }
     match fluent_syntax::parser::parse(source) {
-        Ok(resource) => match resource.body.first() {
-            Some(ast::Entry::Message(message)) => match &message.value {
-                Some(value) => Ok(value.clone()),
-                None => Err("Expected a pattern, found only attributes.".to_string()),
-            },
+        Ok(resource) => match resource.body.as_slice() {
+            [ast::Entry::Message(message)] => {
+                if !message.attributes.is_empty() {
+                    // A line like `.title = …` inside the edited text was
+                    // parsed as an attribute of the synthetic wrapper.
+                    // Returning only the value would silently delete that
+                    // line from the user's edit — refuse instead.
+                    return Err("Lines that look like attribute definitions (.name = …) \
+                         are not part of a pattern."
+                        .to_string());
+                }
+                match &message.value {
+                    Some(value) => Ok(value.clone()),
+                    None => Err("Expected a pattern, found only attributes.".to_string()),
+                }
+            }
             _ => Err("Could not parse the pattern.".to_string()),
         },
         Err((_, errors)) => Err(errors
@@ -361,8 +448,17 @@ pub struct CatalogFile {
     pub original_text: String,
     /// Whether the file existed on disk when loaded.
     pub existed_on_disk: bool,
-    /// Content hash at load time, for conflict detection before saving.
+    /// Whether the loaded/written text carried a UTF-8 BOM. The BOM is
+    /// stripped from `original_text` (the segmenter cannot see it) but
+    /// re-emitted by the renderer and included in `on_disk_hash`.
+    pub had_bom: bool,
+    /// Content hash at load time (of the raw text, BOM included), for
+    /// conflict detection before saving.
     pub on_disk_hash: Option<u64>,
+    /// Per-entry comment contents at load time, in entry order (with
+    /// duplicates). Lets the renderer tell an AST comment the user/merge
+    /// actually changed from one it must leave as raw lines.
+    loaded_comments: Vec<(EntryKey, Option<String>)>,
     /// Keys of entries present at load time, in file order.
     loaded_keys: Vec<EntryKey>,
     /// Entry keys changed (edited, inserted or deleted) since load.
@@ -376,9 +472,16 @@ pub struct CatalogFile {
 impl CatalogFile {
     /// Parse `text` (already read from `path`) into a catalog file.
     pub fn parse_text(relative_path: PathBuf, path: PathBuf, text: &str) -> Self {
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let raw = text;
+        let had_bom = raw.starts_with('\u{feff}');
+        let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let (resource, errors) = parse_ftl(text);
         let loaded_keys: Vec<EntryKey> = resource.body.iter().filter_map(entry_key).collect();
+        let loaded_comments: Vec<(EntryKey, Option<String>)> = resource
+            .body
+            .iter()
+            .filter_map(|e| entry_key(e).map(|k| (k, entry_comment(e))))
+            .collect();
         Self {
             relative_path,
             path,
@@ -386,8 +489,13 @@ impl CatalogFile {
             parse_errors: errors,
             original_text: text.to_string(),
             existed_on_disk: true,
-            on_disk_hash: Some(hash_text(text)),
+            had_bom,
+            // Hash the raw text (BOM included): save re-reads the raw
+            // file from disk, so hashing the stripped text made every
+            // BOM file a permanent false conflict.
+            on_disk_hash: Some(hash_text(raw)),
             loaded_keys,
+            loaded_comments,
             modified: BTreeSet::new(),
             copied: BTreeSet::new(),
         }
@@ -400,9 +508,10 @@ impl CatalogFile {
         let mut copied = BTreeSet::new();
         let mut body: Vec<AstEntry> = Vec::new();
         for entry in &source.resource.body {
-            if matches!(entry, ast::Entry::Junk { .. }) {
-                continue;
-            }
+            // Junk sections carry over too: dropping them here would
+            // silently lose invalid-but-present source content when the
+            // scaffolded file is first rendered (the AST would no longer
+            // contain them for verification to notice).
             if let Some(key) = entry_key(entry)
                 && key.kind == EntryKind::Message
             {
@@ -418,10 +527,14 @@ impl CatalogFile {
             path,
             resource: AstResource { body },
             parse_errors: Vec::new(),
-            original_text: String::new(),
+            // Rendered surgically onto the source text (see render_file),
+            // so untouched lines — Junk included — survive verbatim.
+            original_text: source.original_text.clone(),
             existed_on_disk: false,
+            had_bom: source.had_bom,
             on_disk_hash: None,
-            loaded_keys: Vec::new(),
+            loaded_keys: source.loaded_keys.clone(),
+            loaded_comments: source.loaded_comments.clone(),
             modified: BTreeSet::new(),
             copied,
         }
@@ -488,7 +601,31 @@ impl CatalogFile {
         self.resource
             .body
             .iter()
-            .find(|e| entry_key(e).as_ref() == Some(key))
+            .find(|e| entry_matches_key(e, key))
+    }
+
+    /// Number of message entries (terms excluded) — the denominator
+    /// progress reporting uses, without cloning keys.
+    pub fn message_count(&self) -> usize {
+        self.resource
+            .body
+            .iter()
+            .filter(|e| matches!(e, ast::Entry::Message(_)))
+            .count()
+    }
+
+    /// Comment content this entry had at load time (the `occurrence`-th
+    /// entry with this key, for duplicate ids), for the renderer.
+    pub(crate) fn loaded_comment_at(
+        &self,
+        key: &EntryKey,
+        occurrence: usize,
+    ) -> Option<Option<String>> {
+        self.loaded_comments
+            .iter()
+            .filter(|(k, _)| k == key)
+            .nth(occurrence)
+            .map(|(_, c)| c.clone())
     }
 
     pub fn entry_keys(&self) -> Vec<EntryKey> {
@@ -515,7 +652,7 @@ impl CatalogFile {
         self.resource
             .body
             .iter()
-            .position(|e| entry_key(e).as_ref() == Some(key))
+            .position(|e| entry_matches_key(e, key))
     }
 
     fn mark_modified(&mut self, key: &EntryKey) {
@@ -597,7 +734,31 @@ impl CatalogFile {
             parsed.push((part.clone(), text_to_pattern(text)?));
         }
 
-        if self.get_entry(key).is_none() {
+        // Refuse to clear a term's value while it still has attributes:
+        // the removal below would silently delete those translations too.
+        let effective = self.get_entry(key).or(source_entry);
+        if let Some(entry) = effective
+            && matches!(entry, ast::Entry::Term(_))
+        {
+            let clearing_value = parsed
+                .iter()
+                .any(|(p, pat)| matches!(p, PatternPart::Value) && pattern_is_empty(pat));
+            let has_attributes = entry_parts(entry)
+                .iter()
+                .any(|(p, pat)| matches!(p, PatternPart::Attribute(_)) && !pattern_is_empty(pat))
+                || parsed.iter().any(|(p, pat)| {
+                    matches!(p, PatternPart::Attribute(_)) && !pattern_is_empty(pat)
+                });
+            if clearing_value && has_attributes {
+                return Err(format!(
+                    "Cannot clear the value of term {key} while it has attributes; \
+                     clear the attributes first."
+                ));
+            }
+        }
+
+        let was_missing = self.get_entry(key).is_none();
+        if was_missing {
             let Some(source_entry) = source_entry else {
                 return Err(format!(
                     "No source entry for {key} to create a translation from."
@@ -605,6 +766,17 @@ impl CatalogFile {
             };
             let source_entry = source_entry.clone();
             self.insert_cloned(source_order, &source_entry);
+            // Parts inherited from the source clone that this edit does
+            // not touch are still untranslated copies, not translations.
+            if key.kind == EntryKind::Message
+                && let Some(inserted) = self.get_entry(key).cloned()
+            {
+                for (part, _) in entry_parts(&inserted) {
+                    if !parsed.iter().any(|(p, _)| p == &part) {
+                        self.copied.insert((key.clone(), part));
+                    }
+                }
+            }
         }
 
         {
@@ -612,7 +784,7 @@ impl CatalogFile {
                 .resource
                 .body
                 .iter_mut()
-                .find(|e| entry_key(e).as_ref() == Some(key))
+                .find(|e| entry_matches_key(e, key))
             else {
                 return Err(format!("Entry {key} disappeared while editing."));
             };
@@ -632,10 +804,11 @@ impl CatalogFile {
         if remove {
             self.remove_entry(key);
         }
-        for (part, pattern) in &parsed {
-            if !pattern_is_empty(pattern) {
-                self.copied.remove(&(key.clone(), part.clone()));
-            }
+        // Every part this edit touched stops counting as a source copy —
+        // including parts it cleared (empty), whose stale copied mark
+        // would otherwise linger if the entry survives without them.
+        for (part, _) in &parsed {
+            self.copied.remove(&(key.clone(), part.clone()));
         }
         self.mark_modified(key);
         Ok(())
@@ -649,14 +822,14 @@ impl CatalogFile {
     pub fn sync_from(&mut self, source: &CatalogFile) -> usize {
         let source_order = source.entry_keys();
         let mut added = 0;
-        for source_entry in source.resource.body.clone() {
-            let Some(key) = entry_key(&source_entry) else {
+        for source_entry in &source.resource.body {
+            let Some(key) = entry_key(source_entry) else {
                 continue;
             };
             if self.get_entry(&key).is_none() {
-                if self.insert_cloned(&source_order, &source_entry).is_some() {
+                if self.insert_cloned(&source_order, source_entry).is_some() {
                     if key.kind == EntryKind::Message {
-                        for (part, _) in entry_parts(&source_entry) {
+                        for (part, _) in entry_parts(source_entry) {
                             self.copied.insert((key.clone(), part));
                         }
                     }
@@ -667,19 +840,29 @@ impl CatalogFile {
             }
             // Entry exists: add any parts the source has that it lacks,
             // copying the source pattern and marking just that part copied.
-            let copies: Vec<(PatternPart, AstPattern)> = entry_parts(&source_entry)
+            // Parts still marked as copies are refreshed to the current
+            // source text — otherwise a source edit would strand them as
+            // stale English that starts counting as translated on reopen
+            // (their seed record is pruned once they differ from source).
+            let copies: Vec<(PatternPart, AstPattern)> = entry_parts(source_entry)
                 .into_iter()
                 .map(|(part, pattern)| (part, pattern.clone()))
                 .collect();
+            let copied_before = self.copied_parts(&key);
             let mut added_parts: Vec<PatternPart> = Vec::new();
             if let Some(entry) = self
                 .resource
                 .body
                 .iter_mut()
-                .find(|e| entry_key(e).as_ref() == Some(&key))
+                .find(|e| entry_matches_key(e, &key))
             {
                 for (part, pattern) in copies {
-                    if set_part_if_missing(entry, &part, pattern) {
+                    let changed = if copied_before.contains(&part) {
+                        set_part_overwrite(entry, &part, pattern)
+                    } else {
+                        set_part_if_missing(entry, &part, pattern)
+                    };
+                    if changed {
                         added_parts.push(part);
                     }
                 }
@@ -697,12 +880,34 @@ impl CatalogFile {
         added
     }
 
+    /// Record that an entry's AST comment was changed directly (the
+    /// three-way merge does this), so the renderer splices the new
+    /// comment lines in instead of copying the loaded ones verbatim.
+    pub(crate) fn note_entry_comment_changed(&mut self, key: &EntryKey) {
+        self.mark_modified(key);
+    }
+
     /// Reset edit tracking after the current AST was written to disk.
     pub fn mark_saved(&mut self, written_text: &str) {
-        self.original_text = written_text.to_string();
+        self.had_bom = written_text.starts_with('\u{feff}');
+        let stripped = written_text
+            .strip_prefix('\u{feff}')
+            .unwrap_or(written_text);
+        self.original_text = stripped.to_string();
         self.existed_on_disk = true;
+        // Hash the raw written text (BOM included), matching parse_text
+        // and the re-read at save time.
         self.on_disk_hash = Some(hash_text(written_text));
         self.loaded_keys = self.entry_keys();
+        self.loaded_comments = self
+            .resource
+            .body
+            .iter()
+            .filter_map(|e| entry_key(e).map(|k| (k, entry_comment(e))))
+            .collect();
+        // Diagnostics must describe the file as written, not as loaded
+        // (insertions/deletions above a Junk section shift its lines).
+        self.parse_errors = parse_ftl(stripped).1;
         self.modified.clear();
         // `copied` intentionally survives a save within the session: those
         // entries are still untranslated copies until edited.
@@ -754,6 +959,66 @@ fn apply_parts_entry(entry: &mut AstEntry, parsed: &[(PatternPart, AstPattern)])
             });
         }
         _ => {}
+    }
+}
+
+/// Set `part` to `pattern` unconditionally; returns whether it changed.
+/// Used to refresh still-copied (untranslated) parts from a moved source.
+fn set_part_overwrite(entry: &mut AstEntry, part: &PatternPart, pattern: AstPattern) -> bool {
+    match entry {
+        ast::Entry::Message(m) => match part {
+            PatternPart::Value => {
+                if m.value.as_ref() == Some(&pattern) {
+                    false
+                } else {
+                    m.value = Some(pattern);
+                    true
+                }
+            }
+            PatternPart::Attribute(name) => {
+                if let Some(attr) = m.attributes.iter_mut().find(|a| &a.id.name == name) {
+                    if attr.value == pattern {
+                        false
+                    } else {
+                        attr.value = pattern;
+                        true
+                    }
+                } else {
+                    m.attributes.push(ast::Attribute {
+                        id: ast::Identifier { name: name.clone() },
+                        value: pattern,
+                    });
+                    true
+                }
+            }
+        },
+        ast::Entry::Term(t) => match part {
+            PatternPart::Value => {
+                if t.value == pattern {
+                    false
+                } else {
+                    t.value = pattern;
+                    true
+                }
+            }
+            PatternPart::Attribute(name) => {
+                if let Some(attr) = t.attributes.iter_mut().find(|a| &a.id.name == name) {
+                    if attr.value == pattern {
+                        false
+                    } else {
+                        attr.value = pattern;
+                        true
+                    }
+                } else {
+                    t.attributes.push(ast::Attribute {
+                        id: ast::Identifier { name: name.clone() },
+                        value: pattern,
+                    });
+                    true
+                }
+            }
+        },
+        _ => false,
     }
 }
 
@@ -927,5 +1192,50 @@ mod tests {
         let (_, pattern) = entry_parts(entry).into_iter().next().unwrap();
         assert_eq!(pattern_to_text(pattern), "Bonjour { $name }");
         assert!(target.modified_keys().is_empty());
+    }
+
+    #[test]
+    fn pattern_text_rejects_attribute_lines() {
+        // `.title = …` inside edited text parses as an attribute of the
+        // synthetic wrapper; it must be refused, not silently dropped.
+        let result = text_to_pattern("Hello\n.title = Title");
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn deep_nesting_becomes_junk_instead_of_recursing() {
+        let depth = 5000;
+        let text = format!(
+            "x = {}{}$v{}{}\n",
+            "{".repeat(depth),
+            "",
+            "}".repeat(depth),
+            ""
+        );
+        let file = parse(&text);
+        assert!(!file.parse_errors.is_empty());
+        assert!(file.entries().is_empty());
+        assert!(matches!(
+            file.resource.body.first(),
+            Some(ast::Entry::Junk { .. })
+        ));
+    }
+
+    #[test]
+    fn clearing_term_value_with_attributes_is_refused() {
+        let source = parse("-brand = Aurora\n    .title = Brand\n");
+        let mut target = parse("-brand = Aurore\n    .title = Marque\n");
+        let key = EntryKey::term("brand");
+        let result = target.apply_pattern_texts(
+            Some(&source),
+            &key,
+            &[
+                (PatternPart::Value, String::new()),
+                (PatternPart::Attribute("title".to_string()), "Marque".into()),
+            ],
+        );
+        let err = result.expect_err("clearing a term value with attributes must fail");
+        assert!(err.contains("Cannot clear"), "{err}");
+        assert!(target.get_entry(&key).is_some());
     }
 }
