@@ -46,6 +46,11 @@ base64 = { version = "0.22", optional = true }
 # store, so tokens "saved" in one Entry are invisible to the next.
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"], optional = true }
 
+[build-dependencies]
+# Windows executable icon + version resources (see build.rs); a no-op
+# on other platforms.
+embed-resource = "3.0"
+
 [features]
 default = []
 screenshot = ["eframe/__screenshot", "dep:image"]

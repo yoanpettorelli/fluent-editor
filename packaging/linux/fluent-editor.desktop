@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Fluent Editor
+GenericName=Fluent (.ftl) catalog editor
+Comment=Local-first editor for Mozilla Fluent (.ftl) translation catalogs
+Exec=fluent-editor %F
+Icon=fluent-editor
+Terminal=false
+Categories=Development;Utility;
+Keywords=fluent;translation;localization;l10n;ftl;
+StartupWMClass=fluent-editor

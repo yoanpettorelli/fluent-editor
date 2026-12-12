@@ -1,0 +1,34 @@
+// Windows resource template. build.rs substitutes __ICON_PATH__,
+// __VERSION_NUM__ (e.g. 1,0,0,0) and __VERSION_STR__ (e.g. 1.0.0) from
+// CARGO_PKG_VERSION and compiles the result with embed-resource.
+#include <winver.h>
+
+1 ICON "__ICON_PATH__"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION __VERSION_NUM__
+PRODUCTVERSION __VERSION_NUM__
+FILEOS VOS__WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "Comments", "Local-first editor for Mozilla Fluent (.ftl) translation catalogs\0"
+            VALUE "CompanyName", "Fluent Editor contributors\0"
+            VALUE "FileDescription", "Fluent Editor\0"
+            VALUE "FileVersion", "__VERSION_STR__\0"
+            VALUE "InternalName", "fluent-editor\0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 The Fluent Editor contributors. MIT licensed.\0"
+            VALUE "OriginalFilename", "fluent-editor.exe\0"
+            VALUE "ProductName", "Fluent Editor\0"
+            VALUE "ProductVersion", "__VERSION_STR__\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

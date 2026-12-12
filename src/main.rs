@@ -96,11 +96,21 @@ fn main() -> eframe::Result {
         Cli::Exit(code) => std::process::exit(code),
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Fluent Editor")
+        // Matches the Linux .desktop file name (packaging/linux/) so
+        // Wayland shows the bundled icon; eframe storage is unused.
+        .with_app_id("fluent-editor")
+        .with_inner_size([1320.0, 840.0])
+        .with_min_inner_size([900.0, 600.0]);
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/fluent-editor-256.png"))
+    {
+        viewport = viewport.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Fluent Editor")
-            .with_inner_size([1320.0, 840.0])
-            .with_min_inner_size([900.0, 600.0]),
+        viewport,
         ..Default::default()
     };
 
