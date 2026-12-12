@@ -1,0 +1,265 @@
+name: Release
+
+# Manual releases only: run this workflow from the Actions tab (or
+# `gh workflow run release.yml -f tag=v1.0.0`) on the commit that
+# carries the version bump and the matching CHANGELOG.md section.
+# Nothing is published automatically on tags or pushes.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to create, e.g. v1.0.0 (must match Cargo.toml and CHANGELOG.md)"
+        required: true
+        type: string
+      draft:
+        description: "Create the GitHub release as a draft"
+        required: true
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark the GitHub release as a prerelease"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate tag against Cargo.toml/CHANGELOG.md
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - id: check
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+          tag = os.environ["INPUT_TAG"]
+          version = tag.removeprefix("v")
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              sys.exit(f"tag must look like vX.Y.Z, got {tag!r}")
+          with open("Cargo.toml", "rb") as fh:
+              cargo_version = tomllib.load(fh)["package"]["version"]
+          if cargo_version != version:
+              sys.exit(f"Cargo.toml version is {cargo_version}, tag says {version}")
+          if f"## [{version}]" not in open("CHANGELOG.md", encoding="utf-8").read():
+              sys.exit(f"CHANGELOG.md has no '## [{version}]' section")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+          print(f"validated release {version}")
+          PY
+
+  build-macos:
+    name: Build/package macOS Universal
+    needs: validate
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      # Both slices target macOS 11.0, matching LSMinimumSystemVersion
+      # in packaging/macos/Info.plist.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Separate from CI's dev-test cache, but stable across
+          # releases so each manual release reuses the previous
+          # release's compatible dependency cache.
+          shared-key: release
+
+      - name: Build (aarch64)
+        run: cargo build --release --locked --features github --target aarch64-apple-darwin
+
+      - name: Build (x86_64)
+        run: cargo build --release --locked --features github --target x86_64-apple-darwin
+
+      - name: Combine into a Universal binary
+        run: |
+          mkdir -p dist/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/fluent-editor \
+            target/x86_64-apple-darwin/release/fluent-editor \
+            -output dist/universal/fluent-editor
+          chmod +x dist/universal/fluent-editor
+          lipo -info dist/universal/fluent-editor
+          file dist/universal/fluent-editor
+
+      - name: Package (Fluent Editor.app in a zip)
+        run: python3 scripts/package_release.py --platform macos --version "$VERSION" --binary dist/universal/fluent-editor --output-dir dist
+
+      - name: Verify archive contents
+        run: |
+          ls -lh dist/*.zip
+          unzip -l "dist/fluent-editor-$VERSION-macos-universal.zip"
+          codesign --verify --deep --strict "dist/staging-macos/Fluent Editor.app"
+          plutil -lint "dist/staging-macos/Fluent Editor.app/Contents/Info.plist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/fluent-editor-*-macos-universal.zip
+          if-no-files-found: error
+
+  build-windows:
+    name: Build/package Windows x64
+    needs: validate
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      - name: Build (release, GitHub feature)
+        run: cargo build --release --locked --features github
+
+      - name: Verify binary reports the release version
+        run: |
+          $out = & .\target\release\fluent-editor.exe --version
+          $out
+          if ($out -notmatch [regex]::Escape($env:VERSION)) { throw "version mismatch: $out" }
+
+      - name: Package (zip)
+        run: python scripts/package_release.py --platform windows --version $env:VERSION --binary target/release/fluent-editor.exe --output-dir dist
+
+      - name: Verify archive contents
+        run: |
+          Get-ChildItem dist/*.zip
+          tar -tf (Get-ChildItem dist/*.zip).FullName
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/fluent-editor-*-windows-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build/package Linux x64
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libx11-dev libxkbcommon-x11-dev
+
+      - name: Build (release, GitHub feature)
+        run: cargo build --release --locked --features github
+
+      - name: Verify binary reports the release version
+        run: |
+          out=$(./target/release/fluent-editor --version)
+          echo "$out"
+          grep -q "$VERSION" <<<"$out"
+
+      - name: Package (tar.gz with .desktop entry and icons)
+        run: python3 scripts/package_release.py --platform linux --version "$VERSION" --binary target/release/fluent-editor --output-dir dist
+
+      - name: Verify archive contents
+        run: |
+          ls -lh dist/*.tar.gz
+          tar -tzf "dist/fluent-editor-$VERSION-linux-x64.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist/fluent-editor-*-linux-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [validate, build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Checksums
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          ls -lh artifacts/
+          cd artifacts
+          sha256sum fluent-editor-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+
+      - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          python3 scripts/extract_release_notes.py "$VERSION" release-notes.md
+          cat release-notes.md
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: Fluent Editor ${{ inputs.tag }}
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          fail_on_unmatched_files: true
+          body_path: release-notes.md
+          files: artifacts/*
