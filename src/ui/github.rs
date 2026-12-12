@@ -67,6 +67,8 @@ pub struct GithubUiState {
     /// Last preview/execute failure, shown inside the Sync dialog
     /// (the sidebar notice is hidden behind the modal window).
     sync_error: Option<String>,
+    /// The failure was "no token": the dialog offers Connect….
+    sync_needs_token: bool,
     commit_message: String,
     open_pr: bool,
     draft_pr: bool,
@@ -108,6 +110,7 @@ impl GithubUiState {
             source_choice: None,
             preview: None,
             sync_error: None,
+            sync_needs_token: false,
             commit_message: String::new(),
             open_pr: true,
             draft_pr: false,
@@ -123,6 +126,7 @@ impl GithubUiState {
         self.config = fluent_editor::github::config::load_config(root);
         self.preview = None;
         self.sync_error = None;
+        self.sync_needs_token = false;
         self.connect_info = None;
         self.connect_error = None;
         self.notice = None;
@@ -364,6 +368,7 @@ fn apply_preview_result(state: &mut GithubUiState, preview: SyncPreview) {
         state.commit_message = preview.suggested_message.clone();
     }
     state.sync_error = None;
+    state.sync_needs_token = false;
     state.preview = Some(preview);
 }
 
@@ -728,11 +733,11 @@ impl FluentEditorApp {
             }
         };
         let Some(token) = self.github.resolved_token() else {
-            self.github
-                .fail_sync("No GitHub token available. Open Connect… to add one.".into());
+            self.fail_no_token();
             return;
         };
         self.github.sync_error = None;
+        self.github.sync_needs_token = false;
         let started = self
             .github
             .spawn("Fetching preview from GitHub…", ctx, move || {
@@ -770,14 +775,14 @@ impl FluentEditorApp {
             }
         };
         let Some(token) = self.github.resolved_token() else {
-            self.github
-                .fail_sync("No GitHub token available. Open Connect… to add one.".into());
+            self.fail_no_token();
             return;
         };
         let message = self.github.commit_message.clone();
         let open_pr = self.github.open_pr;
         let draft = self.github.draft_pr;
         self.github.sync_error = None;
+        self.github.sync_needs_token = false;
         let started = self.github.spawn("Syncing with GitHub…", ctx, move || {
             let transport = HttpTransport::new(Some(token.clone()));
             JobEvent::Execute(
@@ -789,6 +794,14 @@ impl FluentEditorApp {
             self.github
                 .fail_sync("A GitHub operation is already running.".into());
         }
+    }
+
+    /// Missing-token failure with a one-click path to Connect…
+    /// from inside the Sync dialog.
+    fn fail_no_token(&mut self) {
+        self.github.sync_needs_token = true;
+        self.github
+            .fail_sync("No GitHub token available. Open Connect… to add one.".into());
     }
 
     fn project_dirty_for_sync(&self) -> bool {
@@ -846,6 +859,7 @@ impl FluentEditorApp {
 
     pub fn open_sync(&mut self, ctx: &Context) {
         self.github.sync_error = None;
+        self.github.sync_needs_token = false;
         self.github.show_sync = true;
         self.github.show_connect = false;
         self.github.show_import = false;
@@ -1113,6 +1127,7 @@ impl FluentEditorApp {
             self.github.token.clear();
         }
         self.github.config = Some(config);
+        self.github.sync_needs_token = false;
         self.github.preview = None;
         self.github.connect_error = None;
         self.github.show_connect = false;
@@ -1257,6 +1272,7 @@ impl FluentEditorApp {
         let mut open = true;
         let mut refresh = false;
         let mut execute = false;
+        let mut open_connect = false;
         dialog_window("GitHub sync")
             .resizable(true)
             .open(&mut open)
@@ -1266,6 +1282,11 @@ impl FluentEditorApp {
                 ui.set_max_width(560.0);
                 if let Some(error) = &self.github.sync_error {
                     error_label(ui, error.clone());
+                    if self.github.sync_needs_token
+                        && ui.add(secondary_button("Open Connect…")).clicked()
+                    {
+                        open_connect = true;
+                    }
                     ui.add_space(4.0);
                 }
                 let Some(preview) = self.github.preview.clone() else {
@@ -1404,6 +1425,9 @@ impl FluentEditorApp {
             });
         if !open {
             self.github.show_sync = false;
+        }
+        if open_connect {
+            self.open_connect();
         }
         if refresh {
             self.start_preview(ctx);

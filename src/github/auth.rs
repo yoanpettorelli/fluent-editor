@@ -71,9 +71,22 @@ impl CredentialStore for KeyringStore {
         Self::entry().ok()?.get_password().ok()
     }
     fn set(&self, token: &str) -> GithubResult<()> {
-        Self::entry()?
+        let entry = Self::entry()?;
+        entry
             .set_password(token)
-            .map_err(|e| GithubError::Io(format!("could not store token in OS keychain: {e}")))
+            .map_err(|e| GithubError::Io(format!("could not store token in OS keychain: {e}")))?;
+        // Verify the store actually retained the value (a no-op or
+        // per-instance backend would otherwise look like success
+        // here and surface later as "no token available").
+        match entry.get_password() {
+            Ok(got) if got == token => Ok(()),
+            Ok(_) => Err(GithubError::Io(
+                "OS keychain stored a different value than the token".into(),
+            )),
+            Err(e) => Err(GithubError::Io(format!(
+                "token could not be verified in OS keychain: {e}"
+            ))),
+        }
     }
     fn delete(&self) -> GithubResult<()> {
         match Self::entry()?.delete_credential() {
@@ -173,6 +186,24 @@ mod tests {
             let (token, source) = resolve_token(&store, None);
             assert_eq!(token, None);
             assert_eq!(source, CredentialSource::None);
+        }
+    }
+
+    #[test]
+    fn default_entry_is_not_the_mock_store() {
+        // Regression: keyring v3 without a platform feature
+        // (apple-native/windows-native/sync-secret-service)
+        // silently uses an in-memory mock whose entries are
+        // invisible to later Entry instances — tokens "saved" there
+        // vanish, and sync reports no token available.
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            let entry = KeyringStore::entry().expect("entry constructs");
+            let debug = format!("{entry:?}");
+            assert!(
+                !debug.contains("MockCredential"),
+                "keyring platform backend feature is missing: {debug}"
+            );
         }
     }
 

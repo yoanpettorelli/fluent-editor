@@ -41,7 +41,10 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 sha1 = { version = "0.10", optional = true }
 base64 = { version = "0.22", optional = true }
-keyring = { version = "3", optional = true }
+# NOTE: keyring v3 has no default platform backend — without these
+# features it silently falls back to a per-instance in-memory mock
+# store, so tokens "saved" in one Entry are invisible to the next.
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"], optional = true }
 
 [features]
 default = []
