@@ -19,6 +19,8 @@ in exactly the format they already have.
 - **Project opening** — native directory picker (or pass a folder on the
   command line), with automatic detection of `locales/`, `l10n/`, `i18n/`
   containers, root-level locale directories, and single-locale folders.
+  Recently opened projects are listed on the welcome screen (persisted
+  in your OS config folder) so reopening is one click.
 - **Sidebar** — Overview/Editor/Table navigation, language
   selection (progress statistics live in the Overview), the
   source-locale picker, and a file list flagging missing files,

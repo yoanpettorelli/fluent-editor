@@ -125,6 +125,15 @@ reported at all.
   last synced head + per-file blob SHAs per branch. Advanced only
   after a fully successful sync. No secrets, no absolute paths.
 
+Both files survive restarts and are reloaded automatically every
+time the project is opened (the sidebar shows the restored
+connection without reconnecting). Tokens are handled separately:
+a token that passes Validate is moved straight into the OS
+keychain (or kept session-only when *Remember* is unchecked) —
+never into either JSON file — so reopening a project normally
+needs no manual reconnect, unless the keychain entry was revoked
+or the token expired.
+
 ## 6. Maintainers, contributors, branches, PRs
 
 Target resolution (per sync, from the token's user):
