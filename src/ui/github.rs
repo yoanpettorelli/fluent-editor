@@ -5,7 +5,7 @@
 //! channel; the UI thread only polls events, writes downloaded
 //! files, and reloads the project.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
@@ -15,8 +15,8 @@ use fluent_editor::github::auth::{CredentialSource, CredentialStore, KeyringStor
 use fluent_editor::github::client::HttpTransport;
 use fluent_editor::github::config::{BranchMode, RemoteConfig, TargetMode, normalize_repo_dir};
 use fluent_editor::github::sync::{
-    ConnectInfo, SyncOutcome, SyncPreview, SyncRequest, TargetKind, execute_sync, preview_sync,
-    validate_and_discover,
+    ConnectInfo, ImportOutcome, SyncOutcome, SyncPreview, SyncRequest, TargetKind, execute_sync,
+    import_catalogs, preview_sync, validate_and_discover,
 };
 use fluent_editor::project::atomic_write;
 
@@ -32,12 +32,17 @@ enum JobEvent {
     Connect(Result<ConnectInfo, String>),
     Preview(Result<SyncPreview, String>),
     Execute(Result<SyncOutcome, String>),
+    Import(Result<ImportOutcome, String>),
 }
 
 pub struct GithubUiState {
     pub config: Option<RemoteConfig>,
     pub show_connect: bool,
     pub show_sync: bool,
+    pub show_import: bool,
+    /// Parent folder chosen for "Open from GitHub"; the project is
+    /// created as `<parent>/<repo>`.
+    import_parent: Option<PathBuf>,
     // Connect form.
     owner: String,
     repo: String,
@@ -78,6 +83,8 @@ impl GithubUiState {
             config: None,
             show_connect: false,
             show_sync: false,
+            show_import: false,
+            import_parent: None,
             owner: String::new(),
             repo: String::new(),
             directory: String::new(),
@@ -113,6 +120,7 @@ impl GithubUiState {
         self.pr_url = None;
         self.show_connect = false;
         self.show_sync = false;
+        self.show_import = false;
     }
 
     fn form_key(&self) -> String {
@@ -177,6 +185,16 @@ impl GithubUiState {
             config.source_locale = existing.source_locale.clone();
         }
         config.validate().map_err(|e| e.to_string())?;
+        Ok(config)
+    }
+
+    /// Config for an import: the validated form values, but always
+    /// with the default shared branch / auto target (importing is
+    /// read-only; branch choices belong to the first sync).
+    fn import_config(&self) -> Result<RemoteConfig, String> {
+        let mut config = self.form_config()?;
+        config.branch_mode = BranchMode::default();
+        config.target_mode = TargetMode::Auto;
         Ok(config)
     }
 
@@ -255,6 +273,91 @@ fn parse_owner_repo(owner: &str, repo: &str) -> (String, String) {
     (owner, repo)
 }
 
+/// Folder an import creates/uses: `<parent>/<repo>`.
+fn import_target(parent: &Path, repo: &str) -> PathBuf {
+    parent.join(repo)
+}
+
+/// An import target must not exist yet, or be an empty directory —
+/// importing never overwrites an existing workspace.
+fn destination_usable(target: &Path) -> Result<(), String> {
+    if !target.exists() {
+        return Ok(());
+    }
+    if !target.is_dir() {
+        return Err(format!(
+            "{} exists and is not a folder; choose another destination.",
+            target.display()
+        ));
+    }
+    match std::fs::read_dir(target) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                Err(format!(
+                    "{} is not empty; importing would clash with its contents. Choose an empty or new folder.",
+                    target.display()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(format!("cannot read {}: {e}", target.display())),
+    }
+}
+
+/// Write an import outcome into `target` (catalogs, local GitHub
+/// config, initial sync state). On failure, a folder created by
+/// this call is removed again so the user can simply retry.
+fn write_import(target: &Path, outcome: &ImportOutcome) -> Result<(), String> {
+    destination_usable(target)?;
+    let created = !target.exists();
+    let write = || -> Result<(), String> {
+        for file in &outcome.files {
+            atomic_write(&target.join(&file.local_rel), &file.text)
+                .map_err(|e| format!("{}: {e}", file.repo_path))?;
+        }
+        fluent_editor::github::config::save_config(target, &outcome.config)
+            .map_err(|e| e.to_string())?;
+        let branch = outcome
+            .config
+            .branch_for(None)
+            .unwrap_or_else(|_| format!("fluent-editor/{}", outcome.source_locale));
+        let mut state = fluent_editor::github::state::SyncState::new();
+        state.branches.insert(
+            branch,
+            fluent_editor::github::state::BranchState {
+                last_synced_commit: outcome.base_head.clone(),
+                files: outcome.blob_shas.clone(),
+            },
+        );
+        fluent_editor::github::state::save_state(target, &state).map_err(|e| e.to_string())
+    };
+    match write() {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if created {
+                let _ = std::fs::remove_dir_all(target);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Persist a just-used import token like the Connect dialog does:
+/// keychain when remembered, otherwise session-only.
+fn remember_import_token(app: &mut FluentEditorApp) {
+    let token = app.github.token.trim().to_string();
+    if token.is_empty() {
+        return;
+    }
+    if app.github.remember_token && KeyringStore.set(&token).is_ok() {
+        app.github.session_token = None;
+    } else {
+        app.github.session_token = Some(token);
+    }
+    app.github.token.clear();
+}
+
 impl FluentEditorApp {
     /// Poll the background job channel (called once per frame).
     pub fn github_poll(&mut self, ctx: &Context) {
@@ -295,7 +398,90 @@ impl FluentEditorApp {
             JobEvent::Execute(Err(message)) => {
                 self.github.set_notice(message, true);
             }
+            JobEvent::Import(Ok(outcome)) => self.apply_import(outcome),
+            JobEvent::Import(Err(message)) => {
+                self.github.connect_error = Some(message);
+            }
         }
+    }
+
+    fn apply_import(&mut self, outcome: ImportOutcome) {
+        let Some(parent) = self.github.import_parent.clone() else {
+            self.github.set_notice(
+                "Import finished but no destination is selected.".into(),
+                true,
+            );
+            return;
+        };
+        let target = import_target(&parent, &outcome.config.repo);
+        if let Err(e) = write_import(&target, &outcome) {
+            self.github.connect_error = Some(e);
+            return;
+        }
+        remember_import_token(self);
+        self.github.show_import = false;
+        let count = outcome.files.len();
+        let source = outcome.source_locale.clone();
+        let label = format!("{}/{}", outcome.config.owner, outcome.config.repo);
+        self.open_path(&target);
+        match self.project.as_mut() {
+            Some(project) => {
+                if project.source_locale() != source {
+                    let _ = project.set_source_locale(&source);
+                }
+                self.github
+                    .set_notice(format!("Imported {count} catalogs from {label}."), false);
+            }
+            None => {
+                let detail = self.error.clone().unwrap_or_default();
+                self.github.set_notice(
+                    format!(
+                        "Files were imported to {} but the project failed to open: {detail}",
+                        target.display()
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn start_import(&mut self, ctx: &Context) {
+        let config = match self.github.import_config() {
+            Ok(c) => c,
+            Err(e) => {
+                self.github.connect_error = Some(e);
+                return;
+            }
+        };
+        if self.github.form_key() != self.github.connect_validated_key {
+            self.github.connect_error = Some(
+                "Validate & discover first, so the destination matches the repository.".into(),
+            );
+            return;
+        }
+        let Some(parent) = self.github.import_parent.clone() else {
+            self.github.connect_error =
+                Some("Choose a destination folder for the imported project.".into());
+            return;
+        };
+        if let Err(e) = destination_usable(&import_target(&parent, &config.repo)) {
+            self.github.connect_error = Some(e);
+            return;
+        }
+        let Some(token) = self.github.resolved_token() else {
+            self.github.connect_error =
+                Some("Paste a GitHub token first (or set FLUENT_EDITOR_GITHUB_TOKEN).".into());
+            return;
+        };
+        self.github.connect_error = None;
+        self.github
+            .spawn("Importing catalogs from GitHub…", ctx, move || {
+                let transport = HttpTransport::new(Some(token.clone()));
+                JobEvent::Import(
+                    import_catalogs(&transport, &config)
+                        .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
+                )
+            });
     }
 
     fn apply_outcome(&mut self, outcome: SyncOutcome) {
@@ -520,11 +706,27 @@ impl FluentEditorApp {
         self.github.connect_error = None;
         self.github.show_connect = true;
         self.github.show_sync = false;
+        self.github.show_import = false;
+    }
+
+    /// Open the "Open from GitHub" import dialog (welcome screen).
+    /// Works with no project open: fields start blank unless a
+    /// connection was already made in this session.
+    pub fn open_import(&mut self) {
+        if self.github.config.is_none() && self.github.owner.is_empty() {
+            self.github.connect_info = None;
+            self.github.connect_error = None;
+            self.github.connect_validated_key.clear();
+        }
+        self.github.show_import = true;
+        self.github.show_connect = false;
+        self.github.show_sync = false;
     }
 
     pub fn open_sync(&mut self, ctx: &Context) {
         self.github.show_sync = true;
         self.github.show_connect = false;
+        self.github.show_import = false;
         if self.github.preview.is_none() && self.github.job.is_none() {
             self.start_preview(ctx);
         }
@@ -533,6 +735,65 @@ impl FluentEditorApp {
     pub fn github_dialogs(&mut self, ctx: &Context) {
         self.connect_dialog(ctx);
         self.sync_dialog(ctx);
+        self.import_dialog(ctx);
+    }
+
+    /// Signed-in/policy line plus the source-language picker,
+    /// shared by the Connect and Import dialogs.
+    fn discovered_summary(&mut self, ui: &mut egui::Ui) {
+        let Some(info) = self.github.connect_info.clone() else {
+            return;
+        };
+        ui.add_space(6.0);
+        ui.label(semi(
+            format!(
+                "Signed in as {}; {} — {}",
+                info.login,
+                info.target_kind.label(),
+                info.policy.describe()
+            ),
+            12.5,
+            INK,
+        ));
+        if info.discovered.locales.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label("Source language");
+                let current = self
+                    .github
+                    .source_choice
+                    .clone()
+                    .unwrap_or_else(|| info.source_locale.clone());
+                egui::ComboBox::from_id_salt("gh_source_locale")
+                    .selected_text(current.clone())
+                    .show_ui(ui, |ui| {
+                        for locale in &info.discovered.locales {
+                            if ui.selectable_label(locale == &current, locale).clicked() {
+                                self.github.source_choice = Some(locale.clone());
+                            }
+                        }
+                    });
+            });
+        } else if let Some(locale) = info.discovered.locales.first() {
+            ui.label(text(format!("Source language: {locale}"), 12.0, MUTED));
+            self.github.source_choice = Some(locale.clone());
+        }
+        ui.label(text(
+            format!(
+                "Directory: {} · locales at {}",
+                if info.discovered.directory.is_empty() {
+                    "(repo root)"
+                } else {
+                    &info.discovered.directory
+                },
+                if info.discovered.locales_root_rel.is_empty() {
+                    "(project root)"
+                } else {
+                    &info.discovered.locales_root_rel
+                }
+            ),
+            12.0,
+            MUTED,
+        ));
     }
 
     fn connect_dialog(&mut self, ctx: &Context) {
@@ -657,59 +918,7 @@ impl FluentEditorApp {
                         ui.label(text(format!("Using token from {source}."), 11.5, MUTED));
                     }
                 }
-                if let Some(info) = self.github.connect_info.clone() {
-                    ui.add_space(6.0);
-                    ui.label(semi(
-                        format!(
-                            "Signed in as {}; {} — {}",
-                            info.login,
-                            info.target_kind.label(),
-                            info.policy.describe()
-                        ),
-                        12.5,
-                        INK,
-                    ));
-                    if info.discovered.locales.len() > 1 {
-                        ui.horizontal(|ui| {
-                            ui.label("Source language");
-                            let current = self
-                                .github
-                                .source_choice
-                                .clone()
-                                .unwrap_or_else(|| info.source_locale.clone());
-                            egui::ComboBox::from_id_salt("gh_source_locale")
-                                .selected_text(current.clone())
-                                .show_ui(ui, |ui| {
-                                    for locale in &info.discovered.locales {
-                                        if ui.selectable_label(locale == &current, locale).clicked()
-                                        {
-                                            self.github.source_choice = Some(locale.clone());
-                                        }
-                                    }
-                                });
-                        });
-                    } else if let Some(locale) = info.discovered.locales.first() {
-                        ui.label(text(format!("Source language: {locale}"), 12.0, MUTED));
-                        self.github.source_choice = Some(locale.clone());
-                    }
-                    ui.label(text(
-                        format!(
-                            "Directory: {} · locales at {}",
-                            if info.discovered.directory.is_empty() {
-                                "(repo root)"
-                            } else {
-                                &info.discovered.directory
-                            },
-                            if info.discovered.locales_root_rel.is_empty() {
-                                "(project root)"
-                            } else {
-                                &info.discovered.locales_root_rel
-                            }
-                        ),
-                        12.0,
-                        MUTED,
-                    ));
-                }
+                self.discovered_summary(ui);
                 if let Some(error) = &self.github.connect_error {
                     ui.label(RichText::new(error.clone()).color(MISSING).size(12.0));
                 }
@@ -815,6 +1024,157 @@ impl FluentEditorApp {
         self.github.show_connect = false;
         self.github
             .set_notice("GitHub connection saved.".into(), false);
+    }
+
+    fn import_dialog(&mut self, ctx: &Context) {
+        if !self.github.show_import {
+            return;
+        }
+        let mut open = true;
+        let mut validate = false;
+        let mut import = false;
+        let mut pick_destination = false;
+        egui::Window::new("Open from GitHub")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    "Import the Fluent catalogs of a repository into a new local \
+                     folder. Only catalogs are downloaded — the rest of the \
+                     repository stays on GitHub, and nothing is pushed.",
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Owner");
+                    ui.add(TextEdit::singleline(&mut self.github.owner).desired_width(150.0));
+                    ui.label("Repo");
+                    ui.add(TextEdit::singleline(&mut self.github.repo).desired_width(150.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Directory in repo (blank = auto-detect)");
+                    ui.add(
+                        TextEdit::singleline(&mut self.github.directory)
+                            .hint_text("e.g. apps/web — blank to auto-detect")
+                            .desired_width(performance_width(ui)),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Base branch (blank = repository default)");
+                    ui.add(
+                        TextEdit::singleline(&mut self.github.base_branch)
+                            .hint_text("main")
+                            .desired_width(120.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.github.token)
+                            .password(true)
+                            .hint_text("github_pat_…")
+                            .desired_width(280.0),
+                    );
+                    if ui.button("Create token ↗").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://github.com/settings/personal-access-tokens/new",
+                        ));
+                    }
+                });
+                ui.checkbox(
+                    &mut self.github.remember_token,
+                    "Remember token in OS keychain (otherwise this session only)",
+                );
+                if self.github.token.trim().is_empty() {
+                    let source = credential_source_label(&self.github.token);
+                    if source != "nowhere yet" {
+                        ui.label(text(format!("Using token from {source}."), 11.5, MUTED));
+                    }
+                }
+                self.discovered_summary(ui);
+                ui.add_space(6.0);
+                let (_, repo_name) = parse_owner_repo(&self.github.owner, &self.github.repo);
+                ui.horizontal(|ui| {
+                    match &self.github.import_parent {
+                        Some(parent) if !repo_name.is_empty() => {
+                            ui.label(text(
+                                format!(
+                                    "Import into: {}",
+                                    import_target(parent, &repo_name).display()
+                                ),
+                                12.0,
+                                MUTED,
+                            ));
+                        }
+                        Some(parent) => {
+                            ui.label(text(
+                                format!("Import under: {}", parent.display()),
+                                12.0,
+                                MUTED,
+                            ));
+                        }
+                        None => {
+                            ui.label(text("No destination folder chosen yet.", 12.0, MUTED));
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("Choose folder…").small())
+                        .clicked()
+                    {
+                        pick_destination = true;
+                    }
+                });
+                if let Some(error) = &self.github.connect_error {
+                    ui.label(RichText::new(error.clone()).color(MISSING).size(12.0));
+                }
+                if let Some(job) = &self.github.job {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(text(job.label.clone(), 12.0, MUTED));
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let busy = self.github.job.is_some();
+                    let validated = self.github.form_key() == self.github.connect_validated_key
+                        && self.github.connect_info.is_some();
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Validate & discover").small())
+                        .clicked()
+                    {
+                        validate = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !busy && validated && self.github.import_parent.is_some(),
+                            egui::Button::new("Import catalogs").small().fill(ACCENT),
+                        )
+                        .clicked()
+                    {
+                        import = true;
+                    }
+                    if ui.add(egui::Button::new("Cancel").small()).clicked() {
+                        self.github.show_import = false;
+                    }
+                });
+            });
+        if !open {
+            self.github.show_import = false;
+        }
+        if pick_destination
+            && let Some(parent) = rfd::FileDialog::new()
+                .set_title("Choose a folder; the project is created inside it")
+                .pick_folder()
+        {
+            self.github.import_parent = Some(parent);
+        }
+        if validate {
+            self.start_connect(ctx);
+        }
+        if import {
+            self.start_import(ctx);
+        }
     }
 
     fn sync_dialog(&mut self, ctx: &Context) {
@@ -1016,4 +1376,105 @@ fn preview_group(ui: &mut egui::Ui, title: &str, paths: &[String]) {
 #[allow(dead_code)]
 fn _target_kind_label(kind: TargetKind) -> &'static str {
     kind.label()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluent_editor::github::discover::DiscoveredLayout;
+    use fluent_editor::github::manifest::blob_sha1;
+    use fluent_editor::github::policy::{PolicySource, SharedPolicy};
+    use fluent_editor::github::sync::ImportedFile;
+    use fluent_editor::project::Project;
+    use std::collections::BTreeMap;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "fluent-editor-import-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn destination_rules_protect_existing_folders() {
+        let root = temp_root("dest");
+        let missing = root.join("new-proj");
+        assert!(destination_usable(&missing).is_ok());
+        std::fs::create_dir_all(&missing).unwrap();
+        assert!(destination_usable(&missing).is_ok(), "empty dir is usable");
+        std::fs::write(missing.join("keep.txt"), "x").unwrap();
+        assert!(destination_usable(&missing).is_err(), "non-empty refused");
+        let file = root.join("a-file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(destination_usable(&file).is_err());
+        assert_eq!(import_target(&root, "my-repo"), root.join("my-repo"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_import_creates_an_openable_project() {
+        let root = temp_root("write");
+        let target = root.join("app");
+        let mut config = RemoteConfig::new("acme", "app");
+        config.locales_root_rel = Some("locales".into());
+        config.source_locale = Some("fr".into());
+        let files = vec![
+            ImportedFile {
+                repo_path: "locales/en-US/app.ftl".into(),
+                local_rel: PathBuf::from("locales/en-US/app.ftl"),
+                text: "hello = Hello\n".into(),
+            },
+            ImportedFile {
+                repo_path: "locales/fr/app.ftl".into(),
+                local_rel: PathBuf::from("locales/fr/app.ftl"),
+                text: "hello = Bonjour\n".into(),
+            },
+        ];
+        let blob_shas: BTreeMap<String, String> = files
+            .iter()
+            .map(|f| (f.repo_path.clone(), blob_sha1(f.text.as_bytes())))
+            .collect();
+        let outcome = ImportOutcome {
+            config: config.clone(),
+            discovered: DiscoveredLayout {
+                directory: String::new(),
+                locales_root_rel: "locales".into(),
+                single_locale: false,
+                locales: vec!["en-US".into(), "fr".into()],
+                catalogs: vec!["app.ftl".into()],
+                source_suggestion: "en-US".into(),
+            },
+            source_locale: "fr".into(),
+            policy: SharedPolicy {
+                shared_metadata: false,
+                source: PolicySource::DefaultLocal,
+            },
+            files,
+            base_head: "abc123".into(),
+            blob_shas,
+        };
+        write_import(&target, &outcome).unwrap();
+        // The imported folder opens as a normal project, the local
+        // GitHub config/state were written, and no token is stored.
+        let project = Project::open(&target).unwrap();
+        assert_eq!(project.locale_codes(), vec!["en-US", "fr"]);
+        assert_eq!(project.progress("fr", None).percent(), 100);
+        let loaded = fluent_editor::github::config::load_config(&target).unwrap();
+        assert_eq!(loaded.owner, "acme");
+        assert_eq!(loaded.source_locale.as_deref(), Some("fr"));
+        let state = fluent_editor::github::state::load_state(&target);
+        assert_eq!(
+            state
+                .branch("fluent-editor/translations")
+                .unwrap()
+                .last_synced_commit,
+            "abc123"
+        );
+        // A second import into the same (now non-empty) folder refuses.
+        assert!(write_import(&target, &outcome).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

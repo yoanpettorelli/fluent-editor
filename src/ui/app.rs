@@ -765,6 +765,16 @@ impl FluentEditorApp {
             {
                 self.open_project_flow();
             }
+            #[cfg(feature = "github")]
+            {
+                ui.add_space(8.0);
+                if ui
+                    .add(egui::Button::new(semi("Open from GitHub…", 14.0, INK)))
+                    .clicked()
+                {
+                    self.open_import();
+                }
+            }
             if let Some(error) = self.error.clone() {
                 ui.add_space(12.0);
                 ui.scope(|ui| {
@@ -799,8 +809,7 @@ impl FluentEditorApp {
                 ui.add_space(8.0);
                 ui.label(text(
                     "Locale folders are detected automatically and missing \
-                     translations fall back to the source. Nothing leaves \
-                     your machine.",
+                     translations fall back to the source.",
                     12.0,
                     MUTED,
                 ));
