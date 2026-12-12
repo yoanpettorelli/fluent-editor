@@ -114,7 +114,18 @@ impl FluentEditorApp {
         let Some(project) = &self.project else {
             return;
         };
-        let locale_stats = project.stats_by_locale();
+        // Generation-keyed stats cache: full-locale + per-file
+        // validation on every frame made the dashboard crawl.
+        let cache_root = project.root().to_path_buf();
+        let cache_gen = project.generation();
+        let locale_stats = match self
+            .overview_cache
+            .as_ref()
+            .filter(|(r, g, _, _, _)| *r == cache_root && *g == cache_gen)
+        {
+            Some((_, _, _, stats, _)) => stats.clone(),
+            None => project.stats_by_locale(),
+        };
         let source_code = project.source_locale().to_string();
         let file_count = project.all_relative_files().len();
         let summary = summarize(&locale_stats, file_count);
@@ -141,7 +152,24 @@ impl FluentEditorApp {
             .iter()
             .find(|s| s.locale == focus)
             .map_or_else(Progress::default, |s| s.progress);
-        let file_stats = project.stats_by_file(&focus);
+        let file_stats = match self
+            .overview_cache
+            .as_ref()
+            .filter(|(r, g, f, _, _)| *r == cache_root && *g == cache_gen && *f == focus)
+        {
+            Some((_, _, _, _, stats)) => stats.clone(),
+            None => {
+                let stats = project.stats_by_file(&focus);
+                self.overview_cache = Some((
+                    cache_root,
+                    cache_gen,
+                    focus.clone(),
+                    locale_stats.clone(),
+                    stats.clone(),
+                ));
+                stats
+            }
+        };
         let target_names: Vec<String> = locale_stats
             .iter()
             .filter(|s| !s.is_source)
@@ -205,7 +233,9 @@ impl FluentEditorApp {
                 let avail = ui.available_width();
                 let gap = 16.0;
                 let cols = if avail >= 720.0 { 4 } else { 2 };
-                let tile_width = ((avail - gap * (cols - 1) as f32) / cols as f32).max(0.0);
+                // Budget every tile's trailing gap too (rows add one
+                // after each tile), or the row overflows by one gap.
+                let tile_width = ((avail - gap * cols as f32) / cols as f32).max(0.0);
                 for chunk in tiles.chunks(cols) {
                     ui.horizontal(|ui| {
                         for (label, value, caption) in chunk {
@@ -307,7 +337,11 @@ impl FluentEditorApp {
                 if let Some(rel) = open_file {
                     self.selected_file = Some(rel);
                     self.selected_entry = None;
-                    self.drafts = None;
+                    // Land in the locale whose stats were showing, not
+                    // whatever locale was targeted before.
+                    if !focus.is_empty() {
+                        self.target_locale = Some(focus.clone());
+                    }
                     self.view = super::app::View::Editor;
                 }
             });

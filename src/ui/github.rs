@@ -5,6 +5,7 @@
 //! channel; the UI thread only polls events, writes downloaded
 //! files, and reloads the project.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
@@ -18,7 +19,6 @@ use fluent_editor::github::sync::{
     ConnectInfo, ImportOutcome, SyncOutcome, SyncPreview, SyncRequest, TargetKind, execute_sync,
     import_catalogs, preview_sync, validate_and_discover,
 };
-use fluent_editor::project::atomic_write;
 
 use super::app::FluentEditorApp;
 use super::theme::{
@@ -27,9 +27,29 @@ use super::theme::{
     text, text_input,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum JobKind {
+    Connect,
+    Preview,
+    Execute,
+    Import,
+}
+
 struct Job {
     rx: Receiver<JobEvent>,
     label: String,
+    kind: JobKind,
+    /// Context captured at spawn time. Poll-time application must use
+    /// these — never whatever project/form happens to be current when
+    /// the worker finishes (switching projects mid-sync used to write
+    /// one project's downloads into another).
+    root: Option<PathBuf>,
+    generation: u64,
+    form_key: String,
+    import_parent: Option<PathBuf>,
+    /// Token the job was started with, so a token pasted/edited while
+    /// the job runs is never persisted by accident.
+    token: Option<String>,
 }
 
 enum JobEvent {
@@ -78,6 +98,16 @@ pub struct GithubUiState {
     notice: Option<String>,
     notice_error: bool,
     pr_url: Option<String>,
+    /// Root of the project jobs snapshot against (set on load).
+    project_root: Option<PathBuf>,
+    /// Bumped on every project load; jobs capture the generation at
+    /// spawn and stale outcomes are dropped at poll time.
+    generation: u64,
+    /// Cached keychain presence (avoids an IPC lookup every frame).
+    keychain_has_token: bool,
+    /// Snapshot hashes (repo path → hash of the local text at execute
+    /// spawn, `None` = absent) re-verified before downloads are written.
+    download_expected: BTreeMap<String, Option<u64>>,
 }
 
 impl Default for GithubUiState {
@@ -119,6 +149,10 @@ impl GithubUiState {
             notice: None,
             notice_error: false,
             pr_url: None,
+            project_root: None,
+            generation: 0,
+            keychain_has_token: false,
+            download_expected: BTreeMap::new(),
         }
     }
 
@@ -134,6 +168,24 @@ impl GithubUiState {
         self.show_connect = false;
         self.show_sync = false;
         self.show_import = false;
+        self.project_root = Some(root.to_path_buf());
+        self.generation += 1;
+        self.download_expected.clear();
+        self.refresh_keychain_cache();
+    }
+
+    pub(crate) fn refresh_keychain_cache(&mut self) {
+        self.keychain_has_token = KeyringStore.get().is_some();
+    }
+
+    /// Whether a background job is running.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Kind of the running job, if any.
+    pub(crate) fn job_kind(&self) -> Option<JobKind> {
+        self.job.as_ref().map(|j| j.kind)
     }
 
     fn form_key(&self) -> String {
@@ -221,12 +273,23 @@ impl GithubUiState {
         if token.is_empty() {
             return;
         }
-        if self.remember_token && store.set(&token).is_ok() {
+        self.persist_token_value(&token, store);
+        self.token.clear();
+    }
+
+    /// Persist an explicit token value (the one a job was started with,
+    /// captured at spawn — never whatever is typed into the field when
+    /// the job happens to finish).
+    fn persist_token_value(&mut self, token: &str, store: &dyn CredentialStore) {
+        let token = token.trim();
+        if token.is_empty() {
+            return;
+        }
+        if self.remember_token && store.set(token).is_ok() {
             self.session_token = None;
         } else {
-            self.session_token = Some(token);
+            self.session_token = Some(token.to_string());
         }
-        self.token.clear();
     }
 
     fn resolved_token(&self) -> Option<String> {
@@ -241,7 +304,14 @@ impl GithubUiState {
     /// Start the single background job. Returns `false` (without
     /// dropping the request silently) when a job is already
     /// running — callers surface that in their dialog.
-    fn spawn<F>(&mut self, label: &str, ctx: &Context, work: F) -> bool
+    fn spawn<F>(
+        &mut self,
+        label: &str,
+        kind: JobKind,
+        ctx: &Context,
+        token: Option<String>,
+        work: F,
+    ) -> bool
     where
         F: FnOnce() -> JobEvent + Send + 'static,
     {
@@ -258,6 +328,12 @@ impl GithubUiState {
         self.job = Some(Job {
             rx,
             label: label.to_string(),
+            kind,
+            root: self.project_root.clone(),
+            generation: self.generation,
+            form_key: self.form_key(),
+            import_parent: self.import_parent.clone(),
+            token,
         });
         true
     }
@@ -317,11 +393,31 @@ fn parse_owner_repo(owner: &str, repo: &str) -> (String, String) {
 
 const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new";
 
-/// Only plain https URLs may be handed to the OS opener.
+/// Only plain https URLs on github.com may be handed to the OS opener.
+/// (The URLs come from the API response; pinning the host keeps a
+/// compromised/fake response from phish-opening arbitrary sites.)
 fn is_safe_http_url(url: &str) -> bool {
-    url.starts_with("https://")
-        && url.len() > "https://".len()
-        && !url.chars().any(|c| c.is_whitespace() || (c as u32) < 0x20)
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty() || url.chars().any(|c| c.is_whitespace() || (c as u32) < 0x20) {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    // No userinfo tricks (`https://github.com@evil/…`).
+    !authority.contains('@') && authority.eq_ignore_ascii_case("github.com")
+}
+
+/// Whether `text` contains the resolved token itself or anything shaped
+/// like a GitHub token (used to keep tokens out of commit messages,
+/// which are pushed verbatim).
+fn message_looks_like_token(text: &str, token: &str) -> bool {
+    if !token.is_empty() && text.contains(token) {
+        return true;
+    }
+    ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "gcr_"]
+        .iter()
+        .any(|prefix| text.contains(prefix))
 }
 
 /// Open `url` in the system browser. `Context::open_url` alone is
@@ -409,14 +505,23 @@ fn destination_usable(target: &Path) -> Result<(), String> {
 /// this call is removed again so the user can simply retry.
 fn write_import(target: &Path, outcome: &ImportOutcome) -> Result<(), String> {
     destination_usable(target)?;
-    let created = !target.exists();
-    let write = || -> Result<(), String> {
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut write = || -> Result<(), String> {
+        // Re-check right before writing (the usable check above raced
+        // the whole fetch), and contain every destination under the
+        // target root before touching the filesystem.
+        destination_usable(target)?;
         for file in &outcome.files {
-            atomic_write(&target.join(&file.local_rel), &file.text)
+            let dest = target.join(&file.local_rel);
+            fluent_editor::project::ensure_contained(target, &dest)
                 .map_err(|e| format!("{}: {e}", file.repo_path))?;
+            fluent_editor::project::atomic_write_under_root(target, &dest, &file.text)
+                .map_err(|e| format!("{}: {e}", file.repo_path))?;
+            written.push(dest);
         }
         fluent_editor::github::config::save_config(target, &outcome.config)
             .map_err(|e| e.to_string())?;
+        written.push(fluent_editor::github::config::config_path(target));
         let branch = outcome
             .config
             .branch_for(None)
@@ -429,13 +534,34 @@ fn write_import(target: &Path, outcome: &ImportOutcome) -> Result<(), String> {
                 files: outcome.blob_shas.clone(),
             },
         );
-        fluent_editor::github::state::save_state(target, &state).map_err(|e| e.to_string())
+        fluent_editor::github::state::save_state(target, &state).map_err(|e| e.to_string())?;
+        written.push(fluent_editor::github::state::state_path(target));
+        Ok(())
     };
     match write() {
         Ok(()) => Ok(()),
         Err(e) => {
-            if created {
-                let _ = std::fs::remove_dir_all(target);
+            // Remove only what this call wrote (a pre-existing empty
+            // target may contain files another process added while we
+            // worked — never delete recursively), then the now-empty
+            // directories we created, deepest first.
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for path in &written {
+                let _ = std::fs::remove_file(path);
+                let mut cur = path.parent().map(Path::to_path_buf);
+                while let Some(d) = cur {
+                    if d == target {
+                        dirs.push(d);
+                        break;
+                    }
+                    cur = d.parent().map(Path::to_path_buf);
+                }
+            }
+            dirs.sort();
+            dirs.dedup();
+            dirs.reverse();
+            for d in dirs {
+                let _ = std::fs::remove_dir(&d);
             }
             Err(e)
         }
@@ -446,6 +572,7 @@ fn write_import(target: &Path, outcome: &ImportOutcome) -> Result<(), String> {
 /// keychain when remembered, otherwise session-only.
 fn remember_import_token(app: &mut FluentEditorApp) {
     app.github.persist_token_field(&KeyringStore);
+    app.github.refresh_keychain_cache();
 }
 
 impl FluentEditorApp {
@@ -465,35 +592,100 @@ impl FluentEditorApp {
                 return;
             }
         };
+        // Capture the spawn-time context before clearing the job, and
+        // drop outcomes whose context no longer matches: applying them
+        // to whatever project/form is current now would write files to
+        // the wrong root (or persist the wrong token).
+        let finished = self.github.job.as_ref().unwrap();
+        let captured_root = finished.root.clone();
+        let captured_generation = finished.generation;
+        let captured_form_key = finished.form_key.clone();
+        let captured_import_parent = finished.import_parent.clone();
+        let captured_token = finished.token.clone();
         self.github.job = None;
+        let stale_project = captured_generation != self.github.generation
+            || captured_root != self.github.project_root;
         match event {
             JobEvent::Connect(Ok(info)) => {
-                // A validated token is credentials for future
-                // sessions too — store it now (keychain/session),
-                // not only when the dialog is confirmed with Save.
-                self.github.persist_token_field(&KeyringStore);
-                self.github.source_choice = Some(info.source_locale.clone());
-                self.github.connect_validated_key = self.github.form_key();
-                self.github.connect_info = Some(info);
-                self.github.connect_error = None;
+                if stale_project || captured_form_key != self.github.form_key() {
+                    self.github.connect_error = Some(
+                        "Validation finished for a previous project or form and was discarded; \
+                         re-validate before saving."
+                            .into(),
+                    );
+                } else {
+                    // A validated token is credentials for future
+                    // sessions too — store the token this job actually
+                    // used (captured at spawn), not whatever is typed
+                    // into the field right now.
+                    if let Some(token) = &captured_token {
+                        self.github.persist_token_value(token, &KeyringStore);
+                        if self.github.token.trim() == token.trim() {
+                            self.github.token.clear();
+                        }
+                        self.github.refresh_keychain_cache();
+                    }
+                    self.github.source_choice = Some(info.source_locale.clone());
+                    self.github.connect_validated_key = captured_form_key;
+                    self.github.connect_info = Some(info);
+                    self.github.connect_error = None;
+                }
             }
             JobEvent::Connect(Err(message)) => {
-                self.github.connect_info = None;
-                self.github.connect_error = Some(message);
+                if !stale_project {
+                    self.github.connect_info = None;
+                    self.github.connect_error = Some(message);
+                }
             }
             JobEvent::Preview(Ok(preview)) => {
-                apply_preview_result(&mut self.github, preview);
+                if stale_project {
+                    self.github.fail_sync(
+                        "Preview finished for a previous project and was discarded.".into(),
+                    );
+                } else {
+                    apply_preview_result(&mut self.github, preview);
+                }
             }
             JobEvent::Preview(Err(message)) => {
-                self.github.fail_sync(message);
+                if !stale_project {
+                    self.github.fail_sync(message);
+                }
             }
-            JobEvent::Execute(Ok(outcome)) => self.apply_outcome(outcome),
+            JobEvent::Execute(Ok(outcome)) => {
+                if stale_project {
+                    self.github.fail_sync(
+                        "Sync finished for a previous project. Remote changes were pushed, \
+                         but downloads were deliberately not written into the current project; \
+                         reopen the original project and sync again."
+                            .into(),
+                    );
+                } else {
+                    self.apply_outcome(outcome);
+                }
+            }
             JobEvent::Execute(Err(message)) => {
-                self.github.fail_sync(message);
+                if !stale_project {
+                    self.github.fail_sync(message);
+                }
             }
-            JobEvent::Import(Ok(outcome)) => self.apply_import(outcome),
+            JobEvent::Import(Ok(outcome)) => {
+                if stale_project
+                    || captured_import_parent != self.github.import_parent
+                    || captured_form_key != self.github.form_key()
+                {
+                    self.github.connect_error = Some(
+                        "Import finished for a previous destination or form and was discarded; \
+                         nothing was written."
+                            .into(),
+                    );
+                } else {
+                    self.apply_import(outcome);
+                }
+            }
             JobEvent::Import(Err(message)) => {
-                self.github.connect_error = Some(message);
+                if !stale_project {
+                    self.github.connect_error = Some(message);
+                }
             }
         }
     }
@@ -513,6 +705,19 @@ impl FluentEditorApp {
         }
         remember_import_token(self);
         self.github.show_import = false;
+        if self.is_dirty() {
+            // Opening the import would discard unsaved edits without
+            // confirmation (open_path has no dirty guard of its own).
+            let count = outcome.files.len();
+            self.github.set_notice(
+                format!(
+                    "Imported {count} catalogs to {} — not opened because the current project has unsaved changes. Open it manually when ready.",
+                    target.display()
+                ),
+                true,
+            );
+            return;
+        }
         let count = outcome.files.len();
         let source = outcome.source_locale.clone();
         let label = format!("{}/{}", outcome.config.owner, outcome.config.repo);
@@ -567,15 +772,19 @@ impl FluentEditorApp {
             return;
         };
         self.github.connect_error = None;
-        let started = self
-            .github
-            .spawn("Importing catalogs from GitHub…", ctx, move || {
+        let started = self.github.spawn(
+            "Importing catalogs from GitHub…",
+            JobKind::Import,
+            ctx,
+            Some(token.clone()),
+            move || {
                 let transport = HttpTransport::new(Some(token.clone()));
                 JobEvent::Import(
                     import_catalogs(&transport, &config)
                         .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
                 )
-            });
+            },
+        );
         if !started {
             self.github.connect_error = Some("A GitHub operation is already running.".into());
         }
@@ -593,18 +802,46 @@ impl FluentEditorApp {
             return;
         }
         let root = project.root().to_path_buf();
-        // Persist the (possibly updated) connection config layout.
-        let config_warning =
-            fluent_editor::github::config::save_config(&root, &outcome.preview.config)
-                .err()
-                .map(|e| e.to_string());
-        self.github.config = Some(outcome.preview.config.clone());
+
+        // Preflight BEFORE writing anything: every destination must be
+        // contained in the root and still match the snapshot taken when
+        // the sync started. An external edit landing during the long
+        // network operation must not be clobbered by a download.
+        for download in &outcome.downloads {
+            let path = root.join(&download.local_rel);
+            if let Err(e) = fluent_editor::project::ensure_contained(&root, &path) {
+                self.github.fail_sync(format!(
+                    "Refusing to write {}: {e}. Nothing was written; sync again after checking the project layout.",
+                    path.display()
+                ));
+                return;
+            }
+            let exists = std::fs::symlink_metadata(&path).is_ok();
+            let unchanged = match self.github.download_expected.get(&download.repo_path) {
+                Some(Some(expected_hash)) => {
+                    exists
+                        && std::fs::read_to_string(&path)
+                            .map(|t| fluent_editor::catalog::hash_text(&t) == *expected_hash)
+                            .unwrap_or(false)
+                }
+                Some(None) => !exists,
+                None => true, // no snapshot recorded (defensive; start_execute always records)
+            };
+            if !unchanged {
+                self.github.fail_sync(format!(
+                    "{} changed on disk during sync; nothing was written. Reload the project and sync again.",
+                    path.display()
+                ));
+                return;
+            }
+        }
 
         let mut write_error: Option<String> = None;
         for download in &outcome.downloads {
             let path = root.join(&download.local_rel);
             let result = match &download.text {
-                Some(text) => atomic_write(&path, text).map_err(|e| e.to_string()),
+                Some(text) => fluent_editor::project::atomic_write_under_root(&root, &path, text)
+                    .map_err(|e| e.to_string()),
                 None => match std::fs::remove_file(&path) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -622,6 +859,14 @@ impl FluentEditorApp {
             ));
             return;
         }
+
+        // Persist the (possibly updated) connection config layout only
+        // after the downloads it describes are safely on disk.
+        let config_warning =
+            fluent_editor::github::config::save_config(&root, &outcome.preview.config)
+                .err()
+                .map(|e| e.to_string());
+        self.github.config = Some(outcome.preview.config.clone());
 
         // Advance local state only after downloads are on disk.
         let mut state = fluent_editor::github::state::load_state(&root);
@@ -705,15 +950,19 @@ impl FluentEditorApp {
             return;
         };
         self.github.connect_error = None;
-        let started = self
-            .github
-            .spawn("Validating and discovering…", ctx, move || {
+        let started = self.github.spawn(
+            "Validating and discovering…",
+            JobKind::Connect,
+            ctx,
+            Some(token.clone()),
+            move || {
                 let transport = HttpTransport::new(Some(token.clone()));
                 JobEvent::Connect(
                     validate_and_discover(&transport, &config)
                         .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
                 )
-            });
+            },
+        );
         if !started {
             self.github.connect_error = Some("A GitHub operation is already running.".into());
         }
@@ -738,15 +987,19 @@ impl FluentEditorApp {
         };
         self.github.sync_error = None;
         self.github.sync_needs_token = false;
-        let started = self
-            .github
-            .spawn("Fetching preview from GitHub…", ctx, move || {
+        let started = self.github.spawn(
+            "Fetching preview from GitHub…",
+            JobKind::Preview,
+            ctx,
+            Some(token.clone()),
+            move || {
                 let transport = HttpTransport::new(Some(token.clone()));
                 JobEvent::Preview(
                     preview_sync(&transport, &request)
                         .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
                 )
-            });
+            },
+        );
         if !started {
             self.github
                 .fail_sync("A GitHub operation is already running.".into());
@@ -779,17 +1032,54 @@ impl FluentEditorApp {
             return;
         };
         let message = self.github.commit_message.clone();
+        // The commit message is pushed to the remote branch/PR verbatim;
+        // a token pasted into it by mistake would become public history.
+        if message_looks_like_token(&message, &token) {
+            self.github.fail_sync(
+                "The commit message looks like it contains a token; remove it before syncing."
+                    .into(),
+            );
+            return;
+        }
+        // Snapshot of on-disk hashes for preflight re-verification when
+        // the outcome lands (keyed by repo path; downloads/merges with
+        // no local counterpart record "absent").
+        {
+            let mut expected: BTreeMap<String, Option<u64>> = BTreeMap::new();
+            if let Some(preview) = &self.github.preview {
+                for file in &request.local_files {
+                    if let Some(repo_path) =
+                        preview.layout.repo_path_for_local_rel(&file.relative_path)
+                    {
+                        expected.insert(
+                            repo_path,
+                            Some(fluent_editor::catalog::hash_text(&file.text)),
+                        );
+                    }
+                }
+                for repo_path in preview.downloads.iter().chain(preview.merges.iter()) {
+                    expected.entry(repo_path.clone()).or_insert(None);
+                }
+            }
+            self.github.download_expected = expected;
+        }
         let open_pr = self.github.open_pr;
         let draft = self.github.draft_pr;
         self.github.sync_error = None;
         self.github.sync_needs_token = false;
-        let started = self.github.spawn("Syncing with GitHub…", ctx, move || {
-            let transport = HttpTransport::new(Some(token.clone()));
-            JobEvent::Execute(
-                execute_sync(&transport, &request, &fingerprint, &message, open_pr, draft)
-                    .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
-            )
-        });
+        let started = self.github.spawn(
+            "Syncing with GitHub…",
+            JobKind::Execute,
+            ctx,
+            Some(token.clone()),
+            move || {
+                let transport = HttpTransport::new(Some(token.clone()));
+                JobEvent::Execute(
+                    execute_sync(&transport, &request, &fingerprint, &message, open_pr, draft)
+                        .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
+                )
+            },
+        );
         if !started {
             self.github
                 .fail_sync("A GitHub operation is already running.".into());
@@ -811,9 +1101,11 @@ impl FluentEditorApp {
                 .drafts
                 .as_ref()
                 .is_some_and(|d| d.syntax_error.is_some())
+            || self.editing_table_cell.is_some()
     }
 
     pub fn open_connect(&mut self) {
+        self.github.refresh_keychain_cache();
         if let Some(config) = &self.github.config {
             self.github.owner = config.owner.clone();
             self.github.repo = config.repo.clone();
@@ -847,6 +1139,7 @@ impl FluentEditorApp {
     /// Works with no project open: fields start blank unless a
     /// connection was already made in this session.
     pub fn open_import(&mut self) {
+        self.github.refresh_keychain_cache();
         if self.github.config.is_none() && self.github.owner.is_empty() {
             self.github.connect_info = None;
             self.github.connect_error = None;
@@ -1033,7 +1326,11 @@ impl FluentEditorApp {
                 });
                 ui.checkbox(&mut self.github.remember_token, "Remember in OS keychain");
                 if self.github.token.trim().is_empty() {
-                    let source = credential_source_label(&self.github.token);
+                    let source = credential_source_label(
+                        &self.github.token,
+                        self.github.session_token.is_some(),
+                        self.github.keychain_has_token,
+                    );
                     if source != "nowhere yet" {
                         muted_label(ui, format!("Using token from {source}."));
                     }
@@ -1060,8 +1357,19 @@ impl FluentEditorApp {
                     {
                         save = true;
                     }
-                    if self.github.config.is_some()
-                        && ui.add(danger_button("Disconnect token")).clicked()
+                    // Offer disconnect whenever a token exists anywhere,
+                    // not only with a saved config — otherwise a token
+                    // stored by validation alone can never be removed
+                    // from the UI. Busy-gated: a running job keeps its
+                    // cloned token regardless.
+                    let has_token = self.github.config.is_some()
+                        || self.github.keychain_has_token
+                        || self.github.session_token.is_some()
+                        || !self.github.token.trim().is_empty();
+                    if has_token
+                        && ui
+                            .add_enabled(!busy, danger_button("Disconnect token"))
+                            .clicked()
                     {
                         disconnect = true;
                     }
@@ -1071,11 +1379,21 @@ impl FluentEditorApp {
             self.github.show_connect = false;
         }
         if disconnect {
-            let _ = KeyringStore.delete();
             self.github.session_token = None;
             self.github.token.clear();
-            self.github
-                .set_notice("GitHub token removed.".into(), false);
+            match KeyringStore.delete() {
+                Ok(()) => {
+                    self.github.refresh_keychain_cache();
+                    self.github
+                        .set_notice("GitHub token removed.".into(), false);
+                }
+                Err(e) => {
+                    self.github.refresh_keychain_cache();
+                    self.github.connect_error = Some(format!(
+                        "Session token cleared, but the OS keychain copy could not be deleted: {e}"
+                    ));
+                }
+            }
         }
         if validate {
             self.start_connect(ctx);
@@ -1126,6 +1444,7 @@ impl FluentEditorApp {
             }
             self.github.token.clear();
         }
+        self.github.refresh_keychain_cache();
         self.github.config = Some(config);
         self.github.sync_needs_token = false;
         self.github.preview = None;
@@ -1184,7 +1503,11 @@ impl FluentEditorApp {
                 });
                 ui.checkbox(&mut self.github.remember_token, "Remember in OS keychain");
                 if self.github.token.trim().is_empty() {
-                    let source = credential_source_label(&self.github.token);
+                    let source = credential_source_label(
+                        &self.github.token,
+                        self.github.session_token.is_some(),
+                        self.github.keychain_has_token,
+                    );
                     if source != "nowhere yet" {
                         muted_label(ui, format!("Using token from {source}."));
                     }
@@ -1369,20 +1692,26 @@ impl FluentEditorApp {
                         ui,
                         format!("{} conflict(s) — sync is blocked:", preview.conflicts.len()),
                     );
-                    for conflict in preview.conflicts.iter().take(12) {
-                        let where_ = match (&conflict.entry_key, &conflict.part) {
-                            (Some(key), Some(part)) => format!(" {key} ({part})"),
-                            (Some(key), None) => format!(" {key}"),
-                            _ => String::new(),
-                        };
-                        error_label(
-                            ui,
-                            format!("{} — {}{}", conflict.repo_path, where_, conflict.message),
-                        );
-                    }
-                    if preview.conflicts.len() > 12 {
-                        error_label(ui, format!("…and {} more.", preview.conflicts.len() - 12));
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("sync-conflicts")
+                        .max_height(160.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for conflict in &preview.conflicts {
+                                let where_ = match (&conflict.entry_key, &conflict.part) {
+                                    (Some(key), Some(part)) => format!(" {key} ({part})"),
+                                    (Some(key), None) => format!(" {key}"),
+                                    _ => String::new(),
+                                };
+                                error_label(
+                                    ui,
+                                    format!(
+                                        "{} — {}{}",
+                                        conflict.repo_path, where_, conflict.message
+                                    ),
+                                );
+                            }
+                        });
                 }
                 if let Some(rate) = &preview.rate_limit {
                     muted_label(ui, format!("API requests left: {}", rate.remaining));
@@ -1438,12 +1767,19 @@ impl FluentEditorApp {
     }
 }
 
-fn credential_source_label(form_token: &str) -> &'static str {
+fn credential_source_label(
+    form_token: &str,
+    has_session: bool,
+    keychain_has: bool,
+) -> &'static str {
+    // Mirrors resolve_token precedence: env → typed/session → keychain.
     if fluent_editor::github::auth::env_token().is_some() {
         "environment variable"
     } else if !form_token.trim().is_empty() {
         "the field above"
-    } else if KeyringStore.get().is_some() {
+    } else if has_session {
+        "session only (this app run)"
+    } else if keychain_has {
         "OS keychain"
     } else {
         "nowhere yet"
@@ -1455,12 +1791,17 @@ fn preview_group(ui: &mut egui::Ui, title: &str, paths: &[String]) {
         return;
     }
     ui.label(semi(format!("{title} ({})", paths.len()), 12.5, INK));
-    for path in paths.iter().take(8) {
-        muted_label(ui, path.clone());
-    }
-    if paths.len() > 8 {
-        muted_label(ui, format!("…and {} more", paths.len() - 8));
-    }
+    // Complete list in a scroll area: truncating the preview to 8 paths
+    // hid approvals uploads/deletions in large syncs behind the count.
+    egui::ScrollArea::vertical()
+        .id_salt(format!("preview-{title}"))
+        .max_height(120.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for path in paths {
+                muted_label(ui, path.clone());
+            }
+        });
 }
 
 // Keep TargetKind referenced for label-only call sites in tests/docs.
@@ -1597,9 +1938,13 @@ mod tests {
     fn spawn_while_busy_is_reported_not_silently_dropped() {
         let mut state = GithubUiState::new();
         let ctx = Context::default();
-        let started = state.spawn("first job", &ctx, || JobEvent::Preview(Err("x".into())));
+        let started = state.spawn("first job", JobKind::Preview, &ctx, None, || {
+            JobEvent::Preview(Err("x".into()))
+        });
         assert!(started);
-        let second = state.spawn("second job", &ctx, || JobEvent::Preview(Err("y".into())));
+        let second = state.spawn("second job", JobKind::Preview, &ctx, None, || {
+            JobEvent::Preview(Err("y".into()))
+        });
         assert!(!second, "busy spawn must be observable to the caller");
         assert_eq!(state.job.as_ref().unwrap().label, "first job");
     }
@@ -1612,6 +1957,14 @@ mod tests {
         assert!(!is_safe_http_url("https://github.com/a b"));
         assert!(!is_safe_http_url("javascript:alert(1)"));
         assert!(!is_safe_http_url("file:///etc/passwd"));
+        assert!(!is_safe_http_url("https://github.com.evil.example/phish"));
+        assert!(!is_safe_http_url("https://github.com@evil.example/phish"));
+        assert!(message_looks_like_token("Translations: update fr", "tok123") == false);
+        assert!(message_looks_like_token("release tok123 now", "tok123"));
+        assert!(message_looks_like_token(
+            "oops github_pat_11ABCDEFG0",
+            "tok123"
+        ));
     }
 
     #[test]

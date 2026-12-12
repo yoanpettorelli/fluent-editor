@@ -173,7 +173,7 @@ impl FluentEditorApp {
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             if let Some(rel) = &self.selected_file {
-                let total = self.all_rows().len();
+                let total = self.all_rows_cached().len();
                 let label = if rows.len() == total {
                     format!("{} · {total} messages", rel.display())
                 } else {
@@ -268,6 +268,13 @@ impl FluentEditorApp {
                     } else {
                         row.key.id.clone()
                     };
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::accesskit::Role::Button,
+                            true,
+                            id_text.clone(),
+                        )
+                    });
                     let mut suffix = String::new();
                     if row.key.is_term() {
                         suffix.push_str(" · term");
@@ -332,7 +339,6 @@ impl FluentEditorApp {
             });
         if let Some(key) = clicked_key {
             self.selected_entry = Some(key);
-            self.drafts = None;
         }
     }
 
@@ -401,7 +407,6 @@ impl FluentEditorApp {
                             .clicked()
                         {
                             self.selected_entry = Some(rows[index + 1].key.to_string());
-                            self.drafts = None;
                         }
                         ui.label(text(
                             format!("{} of {}", index + 1, rows.len()),
@@ -463,11 +468,10 @@ impl FluentEditorApp {
             ));
             if ui.add(secondary_button("Create file structure")).clicked() {
                 let (rel2, target2) = (rel.clone(), snap.target_locale.clone());
-                match self.project.as_mut().unwrap().sync_file(&target2, &rel2) {
-                    Ok(_) => {
-                        self.drafts = None;
-                    }
-                    Err(err) => self.error = Some(err.to_string()),
+                if let Some(project) = self.project.as_mut()
+                    && let Err(err) = project.sync_file(&target2, &rel2)
+                {
+                    self.error = Some(err.to_string());
                 }
             }
         });
@@ -482,11 +486,27 @@ impl FluentEditorApp {
         if snap.is_source_locale {
             return;
         }
+        // With an invalid draft held back, the model text differs from
+        // what is on screen — approving would record hashes for text
+        // the user is not looking at. Disable until the draft is valid.
+        let invalid_draft = self
+            .drafts
+            .as_ref()
+            .is_some_and(|d| d.syntax_error.is_some());
         let rel = self.selected_file.clone();
         let accent_button = |label: &str| primary_button(label);
+        if invalid_draft {
+            ui.label(text(
+                "Approvals are paused while the draft has a syntax error.",
+                12.5,
+                MUTED,
+            ));
+        }
         ui.horizontal_wrapped(|ui| match snap.translation_status {
             TranslationStatus::Approved => {
-                if ui.add(secondary_button("Revoke")).clicked()
+                if ui
+                    .add_enabled(!invalid_draft, secondary_button("Revoke"))
+                    .clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
                     match project.revoke_approval(&snap.target_locale, rel, &snap.key) {
@@ -496,7 +516,9 @@ impl FluentEditorApp {
                 }
             }
             TranslationStatus::NeedsReview => {
-                if ui.add(accent_button("Approve current text")).clicked()
+                if ui
+                    .add_enabled(!invalid_draft, accent_button("Approve current text"))
+                    .clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
                     match project.approve(&snap.target_locale, rel, &snap.key) {
@@ -506,7 +528,9 @@ impl FluentEditorApp {
                 }
             }
             TranslationStatus::Translated => {
-                if ui.add(accent_button("Approve translation")).clicked()
+                if ui
+                    .add_enabled(!invalid_draft, accent_button("Approve translation"))
+                    .clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {
                     match project.approve(&snap.target_locale, rel, &snap.key) {
@@ -522,7 +546,7 @@ impl FluentEditorApp {
                     MUTED,
                 ));
                 if ui
-                    .add(accent_button("Keep source text & approve"))
+                    .add_enabled(!invalid_draft, accent_button("Keep source text & approve"))
                     .clicked()
                     && let (Some(rel), Some(project)) = (&rel, self.project.as_mut())
                 {

@@ -40,46 +40,51 @@ enum Cli {
 
 fn parse_args() -> Cli {
     let mut project: Option<PathBuf> = None;
-    let mut args = std::env::args().skip(1).peekable();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{USAGE}");
-                return Cli::Exit(0);
-            }
-            "-V" | "--version" => {
-                println!("fluent-editor {VERSION}");
-                return Cli::Exit(0);
-            }
-            "--project" => {
-                let Some(value) = args.next() else {
-                    eprintln!("error: --project requires a directory argument\n\n{USAGE}");
-                    return Cli::Exit(2);
-                };
-                if project.is_some() {
-                    eprintln!("error: project directory given more than once\n\n{USAGE}");
-                    return Cli::Exit(2);
-                }
-                project = Some(PathBuf::from(value));
-            }
-            other if other.starts_with("--project=") => {
-                if project.is_some() {
-                    eprintln!("error: project directory given more than once\n\n{USAGE}");
-                    return Cli::Exit(2);
-                }
-                project = Some(PathBuf::from(&other["--project=".len()..]));
-            }
-            other if other.starts_with('-') => {
-                eprintln!("error: unknown option {other}\n\n{USAGE}");
+    // args_os, not args: std::env::args() panics on non-Unicode argv,
+    // which are valid Unix paths.
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg_os) = args.next() {
+        let Some(arg) = arg_os.to_str() else {
+            if project.is_some() {
+                eprintln!("error: project directory given more than once\n\n{USAGE}");
                 return Cli::Exit(2);
             }
-            positional => {
-                if project.is_some() {
-                    eprintln!("error: project directory given more than once\n\n{USAGE}");
-                    return Cli::Exit(2);
-                }
-                project = Some(PathBuf::from(positional));
+            project = Some(PathBuf::from(arg_os));
+            continue;
+        };
+        if arg == "-h" || arg == "--help" {
+            print!("{USAGE}");
+            return Cli::Exit(0);
+        }
+        if arg == "-V" || arg == "--version" {
+            println!("fluent-editor {VERSION}");
+            return Cli::Exit(0);
+        }
+        if arg == "--project" {
+            let Some(value) = args.next() else {
+                eprintln!("error: --project requires a directory argument\n\n{USAGE}");
+                return Cli::Exit(2);
+            };
+            if project.is_some() {
+                eprintln!("error: project directory given more than once\n\n{USAGE}");
+                return Cli::Exit(2);
             }
+            project = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("--project=") {
+            if project.is_some() {
+                eprintln!("error: project directory given more than once\n\n{USAGE}");
+                return Cli::Exit(2);
+            }
+            project = Some(PathBuf::from(value));
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown option {arg}\n\n{USAGE}");
+            return Cli::Exit(2);
+        } else {
+            if project.is_some() {
+                eprintln!("error: project directory given more than once\n\n{USAGE}");
+                return Cli::Exit(2);
+            }
+            project = Some(PathBuf::from(arg_os));
         }
     }
     Cli::Run(project)

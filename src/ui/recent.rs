@@ -30,11 +30,23 @@ impl RecentProjects {
     }
 
     pub fn load_from(path: &Path) -> Self {
+        // Bounded intake: a huge crafted recents file must not stall
+        // startup (whole-file read + stat per line before the cap).
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Self::default();
+        };
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            return Self::default();
+        }
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
         };
         let mut paths: Vec<PathBuf> = Vec::new();
-        for entry in parse(&text) {
+        for line in text.lines().take(64) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry = unescape_path(line);
             if entry.is_dir() && !paths.contains(&entry) {
                 paths.push(entry);
             }

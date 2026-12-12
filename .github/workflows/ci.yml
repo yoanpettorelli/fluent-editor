@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   check:
     name: fmt/clippy/test/build (${{ matrix.os }})
@@ -17,6 +20,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust (stable, fmt + clippy)
         uses: dtolnay/rust-toolchain@stable
@@ -36,10 +41,12 @@ jobs:
 
       - name: Clippy (warnings denied)
         if: runner.os == 'Linux'
-        run: cargo clippy --all-targets --features screenshot -- -D warnings
+        run: cargo clippy --all-targets --features screenshot,github -- -D warnings
 
       - name: Test
-        run: cargo test
+        run: |
+          cargo test
+          cargo test --features github
 
       - name: Build (release)
         run: cargo build --release

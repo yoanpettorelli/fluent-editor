@@ -5,7 +5,7 @@
 use eframe::egui::{
     Align2, Button, Color32, ComboBox, Context, CornerRadius, FontData, FontDefinitions,
     FontFamily, FontId, Frame, Margin, Painter, Rect, Response, RichText, Sense, Shadow, Stroke,
-    StrokeKind, TextEdit, TextStyle, Theme, Ui, Visuals, Window, pos2, vec2,
+    StrokeKind, TextEdit, TextStyle, Theme, Ui, Visuals, WidgetInfo, Window, accesskit, pos2, vec2,
 };
 
 use fluent_editor::catalog::{MessageStatus, Severity};
@@ -311,6 +311,7 @@ pub fn error_label(ui: &mut Ui, value: impl Into<String>) {
 /// when active, muted semibold text otherwise (mockup sidebar).
 pub fn nav_item(ui: &mut Ui, label: &str, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, label.to_string()));
     let fill = if active {
         ACCENT_SOFT
     } else if response.hovered() {
@@ -361,25 +362,39 @@ pub fn ellipsize(painter: &Painter, text: &str, font: &FontId, max_width: f32) -
     if max_width <= 0.0 {
         return String::new();
     }
+    // Bound the work first: inputs are preview lines from user files,
+    // and the old char-by-char relayout was O(n²) glyph layouts.
+    let mut chars: Vec<char> = text.chars().take(8192).collect();
+    let truncated_input = chars.len() == 8192 && text.chars().count() > 8192;
+    if truncated_input {
+        chars.truncate(8191);
+    }
     let width_of = |s: &str| {
         painter
             .layout_no_wrap(s.to_owned(), font.clone(), INK)
             .size()
             .x
     };
-    if width_of(text) <= max_width {
-        return text.to_owned();
+    let full: String = chars.iter().collect();
+    if width_of(&full) <= max_width && !truncated_input {
+        return full;
     }
-    let mut out = String::new();
-    for ch in text.chars() {
-        let trial = format!("{out}{ch}…");
-        if width_of(&trial) > max_width {
-            break;
+    // Binary search the longest fitting prefix (plus the ellipsis).
+    let prefix_string = |n: usize| -> String {
+        let mut s: String = chars[..n].iter().collect();
+        s.push('…');
+        s
+    };
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if width_of(&prefix_string(mid)) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
-        out.push(ch);
     }
-    out.push('…');
-    out
+    prefix_string(lo)
 }
 
 /// Human-readable language name for common locale codes ("fr" →
@@ -457,9 +472,13 @@ pub fn paint_card(painter: &Painter, rect: &Rect) {
 /// `rect` shrunk by `margin` points on every side (content area of a
 /// manually painted card).
 pub fn inner_rect(rect: &Rect, margin: f32) -> Rect {
+    // Clamp so tiny rects never produce an inverted (min > max) rect.
     Rect::from_min_max(
         pos2(rect.left() + margin, rect.top() + margin),
-        pos2(rect.right() - margin, rect.bottom() - margin),
+        pos2(
+            (rect.right() - margin).max(rect.left() + margin),
+            (rect.bottom() - margin).max(rect.top() + margin),
+        ),
     )
 }
 

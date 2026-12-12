@@ -141,7 +141,6 @@ impl FluentEditorApp {
                     Ok(code) => {
                         self.target_locale = Some(code.clone());
                         self.selected_entry = None;
-                        self.drafts = None;
                         self.error = None;
                         self.show_new_language = false;
                         self.new_language_input.clear();

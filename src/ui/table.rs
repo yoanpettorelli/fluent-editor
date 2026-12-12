@@ -19,7 +19,7 @@ use eframe::egui::{
     TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 
-use fluent_editor::catalog::EntryKey;
+use fluent_editor::catalog::{EntryKey, PatternPart, entry_parts, pattern_to_text};
 use fluent_editor::project::{
     TableCell, TableRow, TableSort, TranslationStatus, filter_table_rows, sort_table_rows,
 };
@@ -81,7 +81,9 @@ struct TableEditRequest {
 enum CellAction {
     None,
     StartEdit(TableEditRequest),
-    OpenDetail(PathBuf, String),
+    /// Open rel/key in the Editor, switching the target locale first
+    /// when the click came from that locale's column (`Some`).
+    OpenDetail(PathBuf, String, Option<String>),
 }
 
 struct ToolbarData<'a> {
@@ -125,10 +127,43 @@ impl FluentEditorApp {
                     .filter(|c| !self.table_hidden_locales.contains(*c))
                     .cloned()
                     .collect();
-                let rows_all: Vec<TableRow> = scope_files
-                    .iter()
-                    .flat_map(|rel| project.table_rows(rel, &visible))
-                    .collect();
+                // Generation-keyed cache: rebuilding every row (with
+                // per-entry validation) on every frame made large
+                // catalogs crawl on each keystroke.
+                let cache_key = (
+                    project.root().to_path_buf(),
+                    project.generation(),
+                    visible.clone(),
+                    file_filter.clone(),
+                );
+                let cached_rows = self
+                    .table_cache
+                    .borrow()
+                    .as_ref()
+                    .filter(|(root, generation, vis, filter, _)| {
+                        *root == cache_key.0
+                            && *generation == cache_key.1
+                            && *vis == cache_key.2
+                            && *filter == cache_key.3
+                    })
+                    .map(|(_, _, _, _, rows)| rows.clone());
+                let rows_all: Vec<TableRow> = match cached_rows {
+                    Some(rows) => rows,
+                    None => {
+                        let rows: Vec<TableRow> = scope_files
+                            .iter()
+                            .flat_map(|rel| project.table_rows(rel, &visible))
+                            .collect();
+                        *self.table_cache.borrow_mut() = Some((
+                            cache_key.0,
+                            cache_key.1,
+                            cache_key.2,
+                            cache_key.3,
+                            rows.clone(),
+                        ));
+                        rows
+                    }
+                };
                 (
                     project.locale_codes(),
                     project.source_locale().to_string(),
@@ -265,7 +300,7 @@ impl FluentEditorApp {
                 }
                 let last = rows.len() - 1;
                 for (index, row) in rows.iter().enumerate() {
-                    self.table_row(ui, row, &col_ids, &widths);
+                    self.table_row(ui, row, &col_ids, &widths, &source_code);
                     if index < last {
                         let (rect, _) =
                             ui.allocate_exact_size(vec2(avail_w, 1.0), Sense::hover());
@@ -484,7 +519,14 @@ impl FluentEditorApp {
         });
     }
 
-    fn table_row(&mut self, ui: &mut Ui, row: &TableRow, col_ids: &[String], widths: &[f32]) {
+    fn table_row(
+        &mut self,
+        ui: &mut Ui,
+        row: &TableRow,
+        col_ids: &[String],
+        widths: &[f32],
+        source_code: &str,
+    ) {
         let editing_here = self
             .editing_table_cell
             .as_ref()
@@ -517,6 +559,7 @@ impl FluentEditorApp {
                                 action = CellAction::OpenDetail(
                                     row.relative_path.clone(),
                                     row.key.to_string(),
+                                    None,
                                 );
                             }
                             let file_line = if row.key.is_term() {
@@ -549,6 +592,7 @@ impl FluentEditorApp {
                                 action = CellAction::OpenDetail(
                                     row.relative_path.clone(),
                                     row.key.to_string(),
+                                    Some(source_code.to_string()),
                                 );
                             }
                         }
@@ -568,16 +612,34 @@ impl FluentEditorApp {
         match action {
             CellAction::None => {}
             CellAction::StartEdit(request) => {
-                self.editing_table_cell =
-                    Some((request.locale, request.rel, request.key.to_string()));
-                self.editing_table_text = request.text;
-                self.editing_table_error = None;
-                self.editing_table_focus_pending = true;
+                // Never silently replace a pending edit in another cell.
+                let replacing = self
+                    .editing_table_cell
+                    .as_ref()
+                    .is_some_and(|(loc, rel, key)| {
+                        loc != &request.locale
+                            || rel != &request.rel
+                            || key != &request.key.to_string()
+                    });
+                if !(replacing && !self.editing_table_text.is_empty()) {
+                    self.editing_table_seed = request.text.clone();
+                    self.editing_table_cell =
+                        Some((request.locale, request.rel, request.key.to_string()));
+                    self.editing_table_text = request.text;
+                    self.editing_table_error = None;
+                    self.editing_table_focus_pending = true;
+                }
             }
-            CellAction::OpenDetail(rel, key_display) => {
+            CellAction::OpenDetail(rel, key_display, locale) => {
                 self.selected_file = Some(rel);
                 self.selected_entry = Some(key_display);
-                self.drafts = None;
+                if let Some(locale) = locale {
+                    self.target_locale = Some(locale);
+                }
+                self.editing_table_cell = None;
+                self.editing_table_text.clear();
+                self.editing_table_seed.clear();
+                self.editing_table_error = None;
                 self.view = super::app::View::Editor;
             }
         }
@@ -622,7 +684,26 @@ impl FluentEditorApp {
             ui.painter()
                 .circle_filled(rect.center(), 4.0, translation_status_color(cell.status));
             if cell.text.is_empty() {
-                ui.label(text("—", 13.0, MUTED));
+                // Empty cells are the main "fill this in" case — make
+                // them editable in place like any other cell.
+                let response = ui.add(
+                    Label::new(text("—", 13.0, MUTED)).sense(Sense::click()),
+                );
+                if can_edit {
+                    let double_clicked = response.double_clicked();
+                    response.on_hover_text(format!(
+                        "{}: — double-click to write the translation",
+                        cell.status.label()
+                    ));
+                    if double_clicked {
+                        action = CellAction::StartEdit(TableEditRequest {
+                            locale: locale.to_string(),
+                            rel: row.relative_path.clone(),
+                            key: row.key.clone(),
+                            text: String::new(),
+                        });
+                    }
+                }
             } else {
                 let response = ui.add(
                     Label::new(text(cell.text.clone(), 13.0, INK))
@@ -707,6 +788,7 @@ impl FluentEditorApp {
     fn cancel_table_edit(&mut self) {
         self.editing_table_cell = None;
         self.editing_table_text.clear();
+        self.editing_table_seed.clear();
         self.editing_table_error = None;
         self.editing_table_focus_pending = false;
     }
@@ -719,12 +801,27 @@ impl FluentEditorApp {
         };
         let key = EntryKey::parse(&key_display);
         let text = self.editing_table_text.clone();
+        // Refuse to overwrite a cell that changed underneath this edit
+        // (e.g. fixed in the Editor view while the table editor stayed
+        // open): the seed text must still match the model cell.
+        let seed_ok = self.project.as_ref().is_some_and(|project| {
+            current_cell_text(project, &locale, &rel, &key) == self.editing_table_seed
+        });
+        if !seed_ok {
+            self.editing_table_error = Some(
+                "This cell changed since you started editing it. Cancel and re-open \
+                 the cell to edit the current text."
+                    .into(),
+            );
+            return;
+        }
         let Some(project) = self.project.as_mut() else {
             return;
         };
         match project.apply_table_edit(&locale, &rel, &key, &text) {
             Ok(()) => {
                 self.editing_table_cell = None;
+                self.editing_table_seed.clear();
                 self.editing_table_error = None;
                 self.drafts = None;
             }
@@ -735,13 +832,41 @@ impl FluentEditorApp {
     }
 }
 
+/// Current model text of one table cell (value part, or all parts
+/// joined for attribute-only entries) — mirrors the cell rendering.
+fn current_cell_text(
+    project: &fluent_editor::project::Project,
+    locale: &str,
+    rel: &PathBuf,
+    key: &EntryKey,
+) -> String {
+    let Some(entry) = project.file_for(locale, rel).and_then(|f| f.get_entry(key)) else {
+        return String::new();
+    };
+    let parts = entry_parts(entry);
+    if let Some((_, pattern)) = parts
+        .iter()
+        .find(|(part, _)| matches!(part, PatternPart::Value))
+    {
+        return pattern_to_text(pattern);
+    }
+    parts
+        .iter()
+        .map(|(part, pattern)| format!("{} {}", part.label(), pattern_to_text(pattern)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Allocate a fixed cell and return a child Ui inset by the given
 /// padding (the mockup's 16px horizontal / 10px vertical cell padding).
 fn cell_ui(ui: &mut Ui, width: f32, height: f32, pad_x: f32, pad_y: f32) -> Ui {
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let inner = egui::Rect::from_min_max(
         pos2(rect.left() + pad_x, rect.top() + pad_y),
-        pos2(rect.right() - pad_x, rect.bottom() - pad_y),
+        pos2(
+            (rect.right() - pad_x).max(rect.left() + pad_x),
+            (rect.bottom() - pad_y).max(rect.top() + pad_y),
+        ),
     );
     ui.new_child(
         UiBuilder::new()

@@ -91,6 +91,11 @@ pub struct DraftSet {
     pub entry_key: String,
     pub parts: Vec<DraftPart>,
     pub syntax_error: Option<String>,
+    /// (file, target locale) the drafts were built for. Identity is the
+    /// full context — keying by entry id alone let drafts leak across
+    /// same-key entries in other files/locales.
+    pub file: Option<PathBuf>,
+    pub locale: Option<String>,
 }
 
 /// One row of the message list (derived from source + target files).
@@ -124,6 +129,40 @@ pub struct FluentEditorApp {
     pub search: String,
     pub filter: StatusFilter,
     pub drafts: Option<DraftSet>,
+    /// Invalid drafts parked per (file, locale, entry-key) when the
+    /// user navigates away, restored when they come back — navigation
+    /// must never silently destroy held-back typed text.
+    pub held_drafts: std::collections::HashMap<(Option<PathBuf>, Option<String>, String), DraftSet>,
+    /// Generation-keyed cache of `all_rows()` (root, generation, file,
+    /// locale) → rows. Recomputing validation + search text for every
+    /// entry on every frame made large catalogs crawl.
+    pub rows_cache: std::cell::RefCell<
+        Option<(
+            PathBuf,
+            u64,
+            Option<PathBuf>,
+            Option<String>,
+            Vec<MessageRow>,
+        )>,
+    >,
+    /// Generation-keyed cache for the overview statistics.
+    pub overview_cache: Option<(
+        PathBuf,
+        u64,
+        String,
+        Vec<fluent_editor::project::LocaleStats>,
+        Vec<fluent_editor::project::FileStats>,
+    )>,
+    /// Generation-keyed cache for the multilingual table rows.
+    pub table_cache: std::cell::RefCell<
+        Option<(
+            PathBuf,
+            u64,
+            Vec<String>,
+            Option<PathBuf>,
+            Vec<fluent_editor::project::TableRow>,
+        )>,
+    >,
     pub view: View,
     /// Language whose per-file stats the dashboard shows.
     // Multilingual table view state.
@@ -143,6 +182,10 @@ pub struct FluentEditorApp {
     /// catalogs — the same key can occur in several files.
     pub editing_table_cell: Option<(String, PathBuf, String)>,
     pub editing_table_text: String,
+    /// Cell text as it was when the inline edit started; applying over
+    /// a cell that changed underneath (e.g. fixed in the Editor view)
+    /// is refused instead of silently overwriting the newer text.
+    pub editing_table_seed: String,
     pub editing_table_error: Option<String>,
     pub editing_table_focus_pending: bool,
     // First-open source-locale picker.
@@ -184,6 +227,10 @@ impl FluentEditorApp {
             search: String::new(),
             filter: StatusFilter::All,
             drafts: None,
+            held_drafts: std::collections::HashMap::new(),
+            rows_cache: std::cell::RefCell::new(None),
+            overview_cache: None,
+            table_cache: std::cell::RefCell::new(None),
             view: View::Editor,
             table_search: String::new(),
             table_file_filter: None,
@@ -194,6 +241,7 @@ impl FluentEditorApp {
             table_column_widths: std::collections::HashMap::new(),
             editing_table_cell: None,
             editing_table_text: String::new(),
+            editing_table_seed: String::new(),
             editing_table_error: None,
             editing_table_focus_pending: false,
             show_source_picker: false,
@@ -236,6 +284,19 @@ impl FluentEditorApp {
         self.project.as_ref().is_some_and(|p| p.is_dirty())
     }
 
+    /// Anything the user typed that would be lost by open/reload/quit:
+    /// model edits, metadata, held-back invalid drafts, and a pending
+    /// table-cell edit. (The invalid-draft case used to slip past every
+    /// guard because unparseable text never reaches the model.)
+    pub fn has_unsaved_work(&self) -> bool {
+        self.is_dirty()
+            || self
+                .drafts
+                .as_ref()
+                .is_some_and(|d| d.syntax_error.is_some())
+            || self.editing_table_cell.is_some()
+    }
+
     pub fn dirty_count(&self) -> usize {
         self.project.as_ref().map_or(0, |p| p.dirty_file_count())
     }
@@ -250,6 +311,7 @@ impl FluentEditorApp {
         self.selected_file = project.all_relative_files().into_iter().next();
         self.selected_entry = None;
         self.drafts = None;
+        self.held_drafts.clear();
         self.search.clear();
         self.filter = StatusFilter::All;
         self.view = View::Editor;
@@ -262,11 +324,22 @@ impl FluentEditorApp {
         self.table_column_widths.clear();
         self.editing_table_cell = None;
         self.editing_table_text.clear();
+        self.editing_table_seed.clear();
         self.editing_table_error = None;
         self.editing_table_focus_pending = false;
     }
 
     pub fn open_path(&mut self, path: &Path) {
+        #[cfg(feature = "github")]
+        if self.github.is_busy() {
+            // A running job snapshots against the current project;
+            // switching now would apply its outcome to the wrong root.
+            self.error = Some(
+                "A GitHub operation is still running; wait for it to finish before opening another project."
+                    .into(),
+            );
+            return;
+        }
         match Project::open(path) {
             Ok(mut project) => {
                 self.reset_selection_for_project(&project);
@@ -284,12 +357,27 @@ impl FluentEditorApp {
                 self.show_source_picker = prompt;
                 #[cfg(feature = "github")]
                 self.github.load_for_project(project.root());
+                let warning_text = {
+                    let w = project.warnings();
+                    if w.is_empty() {
+                        None
+                    } else {
+                        Some(format!(
+                            "Opened with {} problem(s) (some catalogs were skipped):\n{}",
+                            w.len(),
+                            w.iter()
+                                .map(|s| format!("• {s}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ))
+                    }
+                };
                 self.project = Some(project);
                 if let Some(opened) = self.project.as_ref() {
                     self.recents.record(opened.root());
                 }
                 self.pending_open = None;
-                self.error = None;
+                self.error = warning_text;
             }
             Err(err) => {
                 self.error = Some(err.to_string());
@@ -323,7 +411,6 @@ impl FluentEditorApp {
             Ok(()) => {
                 self.show_source_picker = false;
                 self.source_picker_error = None;
-                self.drafts = None;
                 // If the editing target was the newly chosen source,
                 // move to the first real target locale if one exists.
                 let target_was_choice = self.target_locale.as_deref() == Some(choice.as_str());
@@ -343,7 +430,7 @@ impl FluentEditorApp {
     }
 
     fn request_open(&mut self, path: PathBuf) {
-        if self.is_dirty() {
+        if self.has_unsaved_work() {
             self.pending_open = Some(path);
         } else {
             self.open_path(&path);
@@ -360,7 +447,15 @@ impl FluentEditorApp {
     }
 
     pub fn reload(&mut self) {
-        if self.is_dirty() {
+        #[cfg(feature = "github")]
+        if self.github.is_busy() {
+            self.error = Some(
+                "A GitHub operation is still running; wait for it to finish before reloading."
+                    .into(),
+            );
+            return;
+        }
+        if self.has_unsaved_work() {
             self.confirm_reload = true;
         } else {
             self.reload_now();
@@ -368,6 +463,14 @@ impl FluentEditorApp {
     }
 
     pub fn reload_now(&mut self) {
+        #[cfg(feature = "github")]
+        if self.github.is_busy() {
+            self.error = Some(
+                "A GitHub operation is still running; wait for it to finish before reloading."
+                    .into(),
+            );
+            return;
+        }
         self.confirm_reload = false;
         if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
             let target = self.target_locale.clone();
@@ -397,6 +500,19 @@ impl FluentEditorApp {
     }
 
     pub fn save(&mut self) {
+        #[cfg(feature = "github")]
+        if matches!(
+            self.github.job_kind(),
+            Some(super::github::JobKind::Execute) | Some(super::github::JobKind::Import)
+        ) {
+            // Saving mid-sync would clear the dirty flag the poll-time
+            // guard relies on, letting stale downloads overwrite the
+            // just-saved files.
+            self.error = Some(
+                "A GitHub operation is still running; wait for it to finish before saving.".into(),
+            );
+            return;
+        }
         let Some(project) = self.project.as_mut() else {
             return;
         };
@@ -412,6 +528,8 @@ impl FluentEditorApp {
                 .map(|p| format!("{} — {}", p.path.display(), p.message))
                 .collect();
             self.error = Some(format!("Some files were not saved:\n{}", lines.join("\n")));
+        } else {
+            self.error = None;
         }
     }
 
@@ -497,9 +615,36 @@ impl FluentEditorApp {
         rows
     }
 
+    /// `all_rows` behind a generation-keyed cache: validation and
+    /// search-text construction per entry, per frame, made large
+    /// catalogs crawl. The key includes the project root (generation
+    /// resets to 0 on every open), file, and target locale.
+    pub fn all_rows_cached(&self) -> Vec<MessageRow> {
+        let Some(project) = &self.project else {
+            return Vec::new();
+        };
+        let key = (
+            project.root().to_path_buf(),
+            project.generation(),
+            self.selected_file.clone(),
+            self.target_locale.clone(),
+        );
+        if let Some((root, generation, file, locale, rows)) = &*self.rows_cache.borrow()
+            && *root == key.0
+            && *generation == key.1
+            && *file == key.2
+            && *locale == key.3
+        {
+            return rows.clone();
+        }
+        let rows = self.all_rows();
+        *self.rows_cache.borrow_mut() = Some((key.0, key.1, key.2, key.3, rows.clone()));
+        rows
+    }
+
     pub fn visible_rows(&self) -> Vec<MessageRow> {
         let needle = self.search.trim().to_lowercase();
-        self.all_rows()
+        self.all_rows_cached()
             .into_iter()
             .filter(|row| self.filter.matches(row.status))
             .filter(|row| needle.is_empty() || row.search_text.contains(&needle))
@@ -521,7 +666,8 @@ impl FluentEditorApp {
                 .find(|r| !r.key.is_term())
                 .or_else(|| rows.first())
                 .map(|r| r.key.to_string());
-            self.drafts = None;
+            // Drafts are intentionally left alone: ensure_drafts parks
+            // an invalid draft for its context and restores it later.
         }
         rows
     }
@@ -543,13 +689,33 @@ impl FluentEditorApp {
         project.file_for(locale, rel)?.get_entry(key).cloned()
     }
 
-    /// (Re)build drafts when the selection changed.
+    /// (Re)build drafts when the selection changed. Draft identity is
+    /// the full (file, locale, key) context; an invalid draft for the
+    /// previous context is parked in `held_drafts` and restored when
+    /// the user navigates back, instead of vanishing.
     pub fn ensure_drafts(&mut self) {
         let Some(sel) = self.selected_entry.clone() else {
             self.drafts = None;
             return;
         };
-        if self.drafts.as_ref().is_some_and(|d| d.entry_key == sel) {
+        let context_file = self.selected_file.clone();
+        let context_locale = self.target_locale.clone();
+        if self.drafts.as_ref().is_some_and(|d| {
+            d.entry_key == sel && d.file == context_file && d.locale == context_locale
+        }) {
+            return;
+        }
+        if let Some(old) = self.drafts.take()
+            && old.syntax_error.is_some()
+        {
+            self.held_drafts.insert(
+                (old.file.clone(), old.locale.clone(), old.entry_key.clone()),
+                old,
+            );
+        }
+        let stash_key = (context_file.clone(), context_locale.clone(), sel.clone());
+        if let Some(held) = self.held_drafts.remove(&stash_key) {
+            self.drafts = Some(held);
             return;
         }
         let key = EntryKey::parse(&sel);
@@ -582,6 +748,8 @@ impl FluentEditorApp {
             entry_key: sel,
             parts,
             syntax_error: None,
+            file: context_file,
+            locale: context_locale,
         });
     }
 
@@ -591,6 +759,11 @@ impl FluentEditorApp {
         let Some(drafts) = self.drafts.clone() else {
             return;
         };
+        // Never apply drafts built for a different (file, locale) context
+        // than the one currently selected.
+        if drafts.file != self.selected_file || drafts.locale != self.target_locale {
+            return;
+        }
         let key = EntryKey::parse(&drafts.entry_key);
         let part_texts: Vec<(PatternPart, String)> = drafts
             .parts
@@ -640,6 +813,13 @@ impl FluentEditorApp {
         };
         self.screenshot_frames += 1;
         ui.ctx().request_repaint();
+        if self.screenshot_frames > 600 && !self.screenshot_requested {
+            // The capture callback never fired; stop repainting forever.
+            eprintln!("fluent-editor: screenshot was not delivered; giving up");
+            self.screenshot_requested = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if self.screenshot_frames >= 10 && !self.screenshot_requested {
             self.screenshot_requested = true;
             let ctx = ui.ctx().clone();
@@ -652,7 +832,14 @@ impl FluentEditorApp {
                 if let Some(rgba) =
                     image::RgbaImage::from_raw(image.width() as u32, image.height() as u32, bytes)
                 {
-                    let _ = image::DynamicImage::ImageRgba8(rgba).save(&path);
+                    if let Err(e) = image::DynamicImage::ImageRgba8(rgba).save(&path) {
+                        eprintln!(
+                            "fluent-editor: could not save screenshot to {}: {e}",
+                            path.display()
+                        );
+                    }
+                } else {
+                    eprintln!("fluent-editor: screenshot pixel data had unexpected size");
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             });
@@ -714,8 +901,19 @@ impl eframe::App for FluentEditorApp {
         #[cfg(feature = "github")]
         self.github_poll(ui.ctx());
         self.handle_shortcuts(ui);
+        #[cfg(feature = "github")]
+        if ui.ctx().input(|i| i.viewport().close_requested()) && self.github.is_busy() {
+            // Quitting mid-job would kill the worker at an arbitrary
+            // point (possibly after the remote push, before downloads).
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.error = Some(
+                "A GitHub operation is still running; wait for it to finish before quitting."
+                    .into(),
+            );
+        }
         if ui.ctx().input(|i| i.viewport().close_requested())
-            && self.is_dirty()
+            && self.has_unsaved_work()
             && !self.confirm_quit
         {
             ui.ctx()
@@ -798,8 +996,10 @@ impl FluentEditorApp {
                     }
                     if let Some(path) = clicked {
                         self.open_path(&path);
-                        if self.project.is_none() {
+                        if self.project.is_none() && !path.is_dir() {
                             // The folder vanished since it was recorded.
+                            // (Other failures — unreadable, no catalogs —
+                            // keep the entry: it may open fine later.)
                             self.recents.remove(&path);
                         }
                     }

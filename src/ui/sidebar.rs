@@ -55,12 +55,20 @@ impl FluentEditorApp {
         if self.view != View::Table {
             section_title(ui, "LANGUAGES");
             ui.add_space(4.0);
-            for code in &codes {
-                let is_source = *code == source;
-                let is_target = target.as_deref() == Some(code.as_str());
-                self.language_row(ui, content_width, code, is_source, is_target);
-                ui.add_space(4.0);
-            }
+            // Bounded height: with many locales the unbounded list used
+            // to push the actions below it off-screen.
+            egui::ScrollArea::vertical()
+                .id_salt("sidebar-languages")
+                .max_height(180.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for code in &codes {
+                        let is_source = *code == source;
+                        let is_target = target.as_deref() == Some(code.as_str());
+                        self.language_row(ui, content_width, code, is_source, is_target);
+                        ui.add_space(4.0);
+                    }
+                });
 
             // Source-locale picker (compact combo, same behavior as before).
             let mut chosen_source: Option<String> = None;
@@ -76,9 +84,10 @@ impl FluentEditorApp {
             );
             if let Some(code) = chosen_source {
                 if let Some(project) = self.project.as_mut() {
-                    let _ = project.set_source_locale(&code);
+                    if let Err(e) = project.set_source_locale(&code) {
+                        self.error = Some(e.to_string());
+                    }
                 }
-                self.drafts = None;
             }
             if !saved_source {
                 ui.horizontal_wrapped(|ui| {
@@ -126,7 +135,9 @@ impl FluentEditorApp {
                         let (total, target_missing_file, target_dirty, has_parse_errors) =
                             match &self.project {
                                 Some(project) => (
-                                    project.progress(target_code, Some(rel)).total,
+                                    // Cheap count only — full per-file
+                                    // progress validation ran every frame.
+                                    project.source_file_message_total(rel),
                                     project.file_for(target_code, rel).is_none()
                                         && !project.is_source_locale(target_code),
                                     project
@@ -303,6 +314,9 @@ impl FluentEditorApp {
         is_target: bool,
     ) {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, code.to_string())
+        });
         if is_target {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(6), ACCENT_SOFT);
@@ -340,7 +354,6 @@ impl FluentEditorApp {
         response.on_hover_text(hover);
         if clicked && !is_target {
             self.target_locale = Some(code.to_string());
-            self.drafts = None;
         }
     }
 
@@ -354,6 +367,13 @@ impl FluentEditorApp {
         flags: FileFlags,
     ) {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::accesskit::Role::Button,
+                true,
+                rel.display().to_string(),
+            )
+        });
         if selected {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(6), ACCENT_SOFT);
@@ -402,7 +422,6 @@ impl FluentEditorApp {
         if clicked {
             self.selected_file = Some(rel.to_path_buf());
             self.selected_entry = None;
-            self.drafts = None;
         }
         // Flags appended after the name when they apply (missing file /
         // unsaved changes / parse errors) — the common case stays clean
