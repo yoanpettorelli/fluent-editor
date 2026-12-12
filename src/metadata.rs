@@ -95,11 +95,39 @@ pub(crate) fn unescape_field(value: &str) -> String {
     out
 }
 
+/// Whether the `.fluent-editor` directory itself is a symlink. Such a
+/// directory would redirect every metadata read/write outside the
+/// project (cloned projects can contain one), so metadata loaders treat
+/// it as absent and savers refuse to write through it.
+pub(crate) fn metadata_dir_is_symlink(root: &Path) -> bool {
+    std::fs::symlink_metadata(metadata_dir(root))
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Read a whole text file with a byte cap, refusing non-regular files
+/// (FIFOs/devices would block or stream forever). `None` on any problem,
+/// matching the lenient-metadata contract.
+pub(crate) fn read_capped_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Size cap for metadata JSON/TSV files. Approvals files grow with the
+/// catalogs they describe; 16 MiB is generous headroom over any real one.
+pub(crate) const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Read the remembered source locale for `root`, if a readable preference
 /// file names one. `None` covers: file missing, unreadable, malformed, or
 /// no valid `source_locale` line — callers fall back to their heuristic.
 pub fn load_saved_source_locale(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(project_meta_path(root)).ok()?;
+    if metadata_dir_is_symlink(root) {
+        return None;
+    }
+    let text = read_capped_text(&project_meta_path(root), 1024 * 1024)?;
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('\t')
             && key == "source_locale"
@@ -115,6 +143,12 @@ pub fn load_saved_source_locale(root: &Path) -> Option<String> {
 
 /// Persist `code` as the remembered source locale for `root`, atomically.
 pub fn save_source_locale(root: &Path, code: &str) -> Result<(), ProjectError> {
+    if metadata_dir_is_symlink(root) {
+        return Err(ProjectError::Io {
+            path: metadata_dir(root),
+            message: "metadata directory is a symlink; refusing to write through it".to_string(),
+        });
+    }
     let path = project_meta_path(root);
     let contents = format!("source_locale\t{}\n", escape_field(code));
     atomic_write(&path, &contents)
@@ -143,12 +177,32 @@ pub fn entry_fingerprint(entry: Option<&AstEntry>) -> u64 {
     let Some(entry) = entry else {
         return stable_hash("");
     };
-    let joined = entry_parts(entry)
-        .iter()
-        .map(|(part, pattern)| format!("{}={}", part.label(), pattern_to_text(pattern)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    stable_hash(&joined)
+    let parts = entry_parts(entry);
+    if parts.len() <= 1 {
+        // Single-part framing is unambiguous (fixed "value=" label) and
+        // keeping it preserves hashes for the overwhelmingly common case.
+        let joined = parts
+            .iter()
+            .map(|(part, pattern)| format!("{}={}", part.label(), pattern_to_text(pattern)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return stable_hash(&joined);
+    }
+    // Multi-part: length-prefix every field so text containing "\n"
+    // can never shift a boundary and alias a different part split.
+    let mut out = String::new();
+    for (part, pattern) in &parts {
+        let label = part.label();
+        let text = pattern_to_text(pattern);
+        out.push_str(&format!(
+            "{}:{}={}:{};",
+            label.len(),
+            label,
+            text.len(),
+            text
+        ));
+    }
+    stable_hash(&out)
 }
 
 /// Whether two entries have exactly the same editable content: same
@@ -166,10 +220,24 @@ pub fn entries_identical(source: Option<&AstEntry>, target: Option<&AstEntry>) -
     if source_parts.is_empty() || source_parts.len() != target_parts.len() {
         return false;
     }
-    source_parts
-        .iter()
-        .zip(target_parts.iter())
-        .all(|((sp, s), (tp, t))| sp == tp && pattern_to_text(s) == pattern_to_text(t))
+    // Order-insensitive: attribute order in the file is formatting, not
+    // content — a copied entry must not read as "translated" merely
+    // because its attributes were reordered.
+    let mut used = vec![false; target_parts.len()];
+    source_parts.iter().all(|(sp, s)| {
+        let s_text = pattern_to_text(s);
+        match target_parts
+            .iter()
+            .zip(used.iter_mut())
+            .find(|((tp, t), u)| !**u && sp == tp && pattern_to_text(t) == s_text)
+        {
+            Some((_, u)) => {
+                *u = true;
+                true
+            }
+            None => false,
+        }
+    })
 }
 
 /// Identity of one approval: a message in one file of one locale.
@@ -192,11 +260,52 @@ pub struct ApprovalRecord {
 /// Path of the approvals JSON file sitting next to a catalog file:
 /// `app.ftl` → `app.approvals.json` in the same directory.
 pub fn approvals_path_for_catalog(catalog_path: &Path) -> PathBuf {
-    let stem = catalog_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "catalog".to_string());
-    catalog_path.with_file_name(format!("{stem}{APPROVALS_SUFFIX}"))
+    // Derive from the raw filename bytes instead of the lossy stem:
+    // `to_string_lossy` collapses distinct non-UTF-8 names onto one
+    // approvals file. An uppercase `.FTL` extension keeps its case in
+    // the derived name so `app.ftl` and `app.FTL` (distinct files on
+    // Linux) never share an approvals file.
+    #[cfg(unix)]
+    let name_bytes: Vec<u8> = {
+        use std::os::unix::ffi::OsStrExt;
+        catalog_path
+            .file_name()
+            .map(|n| n.as_bytes().to_vec())
+            .unwrap_or_else(|| b"catalog.ftl".to_vec())
+    };
+    #[cfg(not(unix))]
+    let name_bytes: Vec<u8> = catalog_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned().into_bytes())
+        .unwrap_or_else(|| b"catalog.ftl".to_vec());
+    let lower: Vec<u8> = name_bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
+    let new_name: Vec<u8> = if lower.ends_with(b".ftl") {
+        let base = &name_bytes[..name_bytes.len() - 4];
+        let mut out = base.to_vec();
+        if &name_bytes[name_bytes.len() - 3..] != b"ftl" {
+            // Non-lowercase extension: keep it in the derived name.
+            out.push(b'.');
+            out.extend_from_slice(&name_bytes[name_bytes.len() - 3..]);
+        }
+        out.extend_from_slice(APPROVALS_SUFFIX.as_bytes());
+        out
+    } else {
+        let base = match name_bytes.iter().rposition(|b| *b == b'.') {
+            Some(dot) if dot > 0 => &name_bytes[..dot],
+            _ => &name_bytes[..],
+        };
+        let mut out = base.to_vec();
+        out.extend_from_slice(APPROVALS_SUFFIX.as_bytes());
+        out
+    };
+    #[cfg(unix)]
+    let os_name: std::ffi::OsString = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(new_name)
+    };
+    #[cfg(not(unix))]
+    let os_name: std::ffi::OsString = String::from_utf8_lossy(&new_name).into_owned().into();
+    catalog_path.with_file_name(os_name)
 }
 
 fn json_escape(value: &str) -> String {
@@ -294,11 +403,17 @@ impl JsonParser {
         }
     }
 
-    fn parse_value(&mut self) -> Option<JsonValue> {
+    fn parse_value(&mut self, depth: usize) -> Option<JsonValue> {
+        // The parser (and JsonValue drop) recurse per nesting level; an
+        // adversarial approvals file must fail closed long before the
+        // stack does.
+        if depth > 100 {
+            return None;
+        }
         self.skip_ws();
         match self.peek()? {
-            '{' => self.parse_object(),
-            '[' => self.parse_array(),
+            '{' => self.parse_object(depth),
+            '[' => self.parse_array(depth),
             '"' => self.parse_string().map(JsonValue::String),
             't' => self.parse_literal("true", JsonValue::Bool(true)),
             'f' => self.parse_literal("false", JsonValue::Bool(false)),
@@ -401,7 +516,7 @@ impl JsonParser {
         }
     }
 
-    fn parse_object(&mut self) -> Option<JsonValue> {
+    fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
         self.pos += 1; // '{'
         let mut entries = Vec::new();
         self.skip_ws();
@@ -417,7 +532,7 @@ impl JsonParser {
                 return None;
             }
             self.pos += 1;
-            let value = self.parse_value()?;
+            let value = self.parse_value(depth + 1)?;
             entries.push((key, value));
             self.skip_ws();
             match self.peek()? {
@@ -431,7 +546,7 @@ impl JsonParser {
         }
     }
 
-    fn parse_array(&mut self) -> Option<JsonValue> {
+    fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -440,7 +555,7 @@ impl JsonParser {
             return Some(JsonValue::Array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(depth + 1)?);
             self.skip_ws();
             match self.peek()? {
                 ',' => self.pos += 1,
@@ -468,21 +583,40 @@ fn json_object_get<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue>
 /// unopenable. Hand-edited whitespace/key order is accepted.
 pub fn parse_approvals_json(text: &str) -> BTreeMap<String, ApprovalRecord> {
     let mut out = BTreeMap::new();
-    let Some(value) = JsonParser::new(text).parse_value() else {
+    let mut parser = JsonParser::new(text);
+    let Some(value) = parser.parse_value(0) else {
         return out;
     };
-    if !matches!(value, JsonValue::Object(_)) {
+    parser.skip_ws();
+    if parser.pos != parser.chars.len() {
+        // Trailing content after the document: not our file format.
         return out;
     }
-    if let Some(JsonValue::Number(version)) = json_object_get(&value, "version")
-        && version.parse::<u64>().ok() != Some(APPROVALS_FORMAT_VERSION)
-    {
+    let JsonValue::Object(top) = &value else {
         return out;
+    };
+    // Duplicated header keys are ambiguous — refuse the document rather
+    // than guessing which occurrence wins.
+    for key in ["version", "approvals"] {
+        if top.iter().filter(|(k, _)| k == key).count() > 1 {
+            return out;
+        }
+    }
+    // A numeric version 1 is required; a missing or non-numeric version
+    // used to slip past the gate entirely.
+    match json_object_get(&value, "version") {
+        Some(JsonValue::Number(version))
+            if version.parse::<u64>().ok() == Some(APPROVALS_FORMAT_VERSION) => {}
+        _ => return out,
     }
     let Some(JsonValue::Object(entries)) = json_object_get(&value, "approvals") else {
         return out;
     };
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for (id, record) in entries {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
         let (Some(JsonValue::String(source)), Some(JsonValue::String(translation))) = (
             json_object_get(record, "source_hash"),
             json_object_get(record, "translation_hash"),
@@ -506,12 +640,58 @@ pub fn parse_approvals_json(text: &str) -> BTreeMap<String, ApprovalRecord> {
     out
 }
 
+/// Like [`parse_approvals_json`], but additionally rejects the document
+/// when its written `locale`/`catalog` header names a different catalog
+/// than the one being loaded — an approvals file copied from another
+/// locale must not silently apply here.
+pub fn parse_approvals_json_for(
+    text: &str,
+    locale: &str,
+    catalog_relative_path: &Path,
+) -> BTreeMap<String, ApprovalRecord> {
+    let mut parser = JsonParser::new(text);
+    let Some(value) = parser.parse_value(0) else {
+        return BTreeMap::new();
+    };
+    if let Some(JsonValue::String(l)) = json_object_get(&value, "locale")
+        && l != locale
+    {
+        return BTreeMap::new();
+    }
+    let expected_catalog = catalog_relative_path.to_string_lossy().replace('\\', "/");
+    if let Some(JsonValue::String(c)) = json_object_get(&value, "catalog")
+        && c != &expected_catalog
+    {
+        return BTreeMap::new();
+    }
+    parse_approvals_json(text)
+}
+
 /// Load approvals for one catalog from its sibling JSON file
 /// (missing/malformed file → empty).
 pub fn load_approvals_for(catalog_path: &Path) -> BTreeMap<String, ApprovalRecord> {
-    match std::fs::read_to_string(approvals_path_for_catalog(catalog_path)) {
-        Ok(text) => parse_approvals_json(&text),
-        Err(_) => BTreeMap::new(),
+    match read_capped_text(
+        &approvals_path_for_catalog(catalog_path),
+        MAX_METADATA_BYTES,
+    ) {
+        Some(text) => parse_approvals_json(&text),
+        None => BTreeMap::new(),
+    }
+}
+
+/// Load approvals for one catalog, rejecting a file whose header names
+/// a different locale/catalog (see [`parse_approvals_json_for`]).
+pub fn load_approvals_for_checked(
+    catalog_path: &Path,
+    locale: &str,
+    catalog_relative_path: &Path,
+) -> BTreeMap<String, ApprovalRecord> {
+    match read_capped_text(
+        &approvals_path_for_catalog(catalog_path),
+        MAX_METADATA_BYTES,
+    ) {
+        Some(text) => parse_approvals_json_for(&text, locale, catalog_relative_path),
+        None => BTreeMap::new(),
     }
 }
 
@@ -594,17 +774,29 @@ fn path_from_field(field: &str) -> PathBuf {
 #[derive(Clone, Debug, Default)]
 pub struct StateStore {
     seeds: BTreeSet<SeedKey>,
+    /// Source-part text hash at seed-creation time (`stable_hash` of the
+    /// canonical source pattern text), keyed by seed. Lets a seed stay
+    /// honored after the source text itself moves — without it, a stale
+    /// copy would be pruned on reopen and count as translated.
+    seed_source_hashes: BTreeMap<SeedKey, u64>,
     legacy_approvals: BTreeMap<ApprovalKey, ApprovalRecord>,
     dirty: bool,
+    /// Hash of `state.tsv` as loaded (`None` = absent/unreadable then).
+    /// `save` refuses to overwrite when the file changed underneath us.
+    loaded_hash: Option<u64>,
 }
 
 impl StateStore {
     /// Load records for the project rooted at `root` (empty if none).
     pub fn load(root: &Path) -> Self {
         let mut store = Self::default();
-        let Ok(text) = std::fs::read_to_string(state_path(root)) else {
+        if metadata_dir_is_symlink(root) {
+            return store;
+        }
+        let Some(text) = read_capped_text(&state_path(root), MAX_METADATA_BYTES) else {
             return store;
         };
+        store.loaded_hash = Some(stable_hash(&text));
         for line in text.lines() {
             let fields: Vec<&str> = line.split('\t').collect();
             if fields.first() != Some(&"v1") {
@@ -630,16 +822,23 @@ impl StateStore {
                         },
                     );
                 }
-                Some("U") if fields.len() == 6 => {
+                Some("U") if fields.len() == 6 || fields.len() == 7 => {
                     let Some(part) = part_from_label(&unescape_field(fields[5])) else {
                         continue;
                     };
-                    store.seeds.insert(SeedKey {
+                    let seed = SeedKey {
                         locale: unescape_field(fields[2]),
                         relative_path: path_from_field(fields[3]),
                         entry_key: EntryKey::parse(&unescape_field(fields[4])),
                         part,
-                    });
+                    };
+                    store.seeds.insert(seed.clone());
+                    // Optional 7th field: source-part hash at seed time.
+                    if let Some(hash_field) = fields.get(6)
+                        && let Ok(hash) = u64::from_str_radix(hash_field, 16)
+                    {
+                        store.seed_source_hashes.insert(seed, hash);
+                    }
                 }
                 _ => continue,
             }
@@ -649,21 +848,58 @@ impl StateStore {
 
     /// Write all seed records atomically (legacy approval lines are
     /// never written back — approvals live in JSON now). Clears the
-    /// dirty flag on success.
+    /// dirty flag on success. Refuses when `state.tsv` changed on disk
+    /// since load, instead of silently overwriting the other writer.
     pub fn save(&mut self, root: &Path) -> Result<(), ProjectError> {
+        if metadata_dir_is_symlink(root) {
+            return Err(ProjectError::Io {
+                path: metadata_dir(root),
+                message: "metadata directory is a symlink; refusing to write through it"
+                    .to_string(),
+            });
+        }
+        let path = state_path(root);
+        let exists_now = std::fs::symlink_metadata(&path).is_ok();
+        let current_hash = read_capped_text(&path, MAX_METADATA_BYTES).map(|t| stable_hash(&t));
+        // Unchanged means: still absent when absent at load, or the same
+        // readable hash as loaded. Anything else — created, deleted,
+        // edited, or grown past the readable cap — is a conflict.
+        let unchanged = match (exists_now, current_hash, self.loaded_hash) {
+            (false, _, None) => true,
+            (true, Some(cur), Some(loaded)) => cur == loaded,
+            _ => false,
+        };
+        if !unchanged {
+            return Err(ProjectError::Conflict(path));
+        }
         let mut out = String::new();
         for seed in &self.seeds {
             out.push_str(&format!(
-                "v1\tU\t{}\t{}\t{}\t{}\n",
+                "v1\tU\t{}\t{}\t{}\t{}",
                 escape_field(&seed.locale),
                 path_field(&seed.relative_path),
                 escape_field(&seed.entry_key.to_string()),
                 escape_field(&seed.part.label()),
             ));
+            if let Some(hash) = self.seed_source_hashes.get(seed) {
+                out.push_str(&format!("\t{hash:016x}"));
+            }
+            out.push('\n');
         }
-        atomic_write(&state_path(root), &out)?;
+        atomic_write(&path, &out)?;
+        self.loaded_hash = Some(stable_hash(&out));
         self.dirty = false;
         Ok(())
+    }
+
+    /// Record the source-part hash for a seed (see the field docs).
+    pub fn set_seed_source_hash(&mut self, seed: &SeedKey, hash: u64) {
+        self.seed_source_hashes.insert(seed.clone(), hash);
+    }
+
+    /// Source-part hash recorded for a seed (`0` = unknown/legacy).
+    pub fn seed_source_hash(&self, seed: &SeedKey) -> u64 {
+        self.seed_source_hashes.get(seed).copied().unwrap_or(0)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -719,6 +955,9 @@ impl StateStore {
         }
         self.seeds
             .retain(|s| !(s.locale == locale && s.relative_path == relative_path));
+        self.seed_source_hashes.retain(|seed, _| {
+            !(seed.locale == locale && seed.relative_path == relative_path) || new.contains(seed)
+        });
         self.seeds.extend(new);
         self.dirty = true;
         true
@@ -729,6 +968,8 @@ impl StateStore {
     /// reaches disk on the next metadata save for any reason.
     pub(crate) fn retain_seeds(&mut self, keep: &BTreeSet<SeedKey>) {
         self.seeds.retain(|seed| keep.contains(seed));
+        self.seed_source_hashes
+            .retain(|seed, _| keep.contains(seed));
     }
 }
 
@@ -884,5 +1125,104 @@ mod tests {
             approvals_path_for_catalog(Path::new("locales/fr/browser/menu.ftl")),
             PathBuf::from("locales/fr/browser/menu.approvals.json")
         );
+        // Uppercase-extension catalogs must not share the lowercase
+        // file on case-sensitive filesystems.
+        assert_eq!(
+            approvals_path_for_catalog(Path::new("locales/fr/app.FTL")),
+            PathBuf::from("locales/fr/app.FTL.approvals.json")
+        );
+    }
+
+    #[test]
+    fn deeply_nested_approvals_json_is_rejected_not_crash() {
+        let depth = 100_000;
+        let mut text = String::from("{\"version\":1,\"approvals\":{\"x\":");
+        text.push_str(&"[".repeat(depth));
+        text.push_str(&"]".repeat(depth));
+        text.push_str("}}");
+        assert!(parse_approvals_json(&text).is_empty());
+    }
+
+    #[test]
+    fn approvals_json_requires_numeric_version_and_no_trailing_content() {
+        let rec = "{\"source_hash\":\"1\",\"translation_hash\":\"2\"}";
+        let doc =
+            |version: &str| format!("{{\"version\":{version},\"approvals\":{{\"x\":{rec}}}}}");
+        assert_eq!(parse_approvals_json(&doc("1")).len(), 1);
+        // String version used to bypass the gate.
+        assert!(parse_approvals_json(&doc("\"1\"")).is_empty());
+        // Missing version is not version 1.
+        let missing = format!("{{\"approvals\":{{\"x\":{rec}}}}}");
+        assert!(parse_approvals_json(&missing).is_empty());
+        // Trailing junk after the document.
+        assert!(parse_approvals_json(&format!("{} garbage", doc("1"))).is_empty());
+        // Duplicate approval id: first occurrence wins.
+        let dup = format!(
+            "{{\"version\":1,\"approvals\":{{\"x\":{rec},\"x\":{{\"source_hash\":\"9\",\"translation_hash\":\"9\"}}}}}}"
+        );
+        let parsed = parse_approvals_json(&dup);
+        assert_eq!(parsed["x"].source_hash, 1);
+    }
+
+    #[test]
+    fn approvals_header_mismatch_is_rejected() {
+        let mut approvals = BTreeMap::new();
+        approvals.insert(
+            "x".to_string(),
+            ApprovalRecord {
+                target_hash: 1,
+                source_hash: 2,
+            },
+        );
+        let text = render_approvals_json("fr", Path::new("app.ftl"), "en-US", &approvals);
+        assert_eq!(
+            parse_approvals_json_for(&text, "fr", Path::new("app.ftl")),
+            approvals
+        );
+        assert!(parse_approvals_json_for(&text, "de", Path::new("app.ftl")).is_empty());
+        assert!(parse_approvals_json_for(&text, "fr", Path::new("menu.ftl")).is_empty());
+    }
+
+    #[test]
+    fn state_save_refuses_external_change() {
+        let root = std::env::temp_dir().join(format!(
+            "fluent-editor-meta-conflict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = StateStore::default();
+        store.save(&root).unwrap();
+        let mut loaded = StateStore::load(&root);
+        // External writer changes the file after load.
+        std::fs::write(state_path(&root), "v1\tU\tfr\tapp.ftl\tx\tvalue\n").unwrap();
+        assert!(matches!(
+            loaded.save(&root),
+            Err(crate::project::ProjectError::Conflict(_))
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_source_hash_roundtrips() {
+        let root = std::env::temp_dir().join(format!(
+            "fluent-editor-meta-seedhash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let seed = SeedKey {
+            locale: "fr".to_string(),
+            relative_path: PathBuf::from("app.ftl"),
+            entry_key: EntryKey::message("msg"),
+            part: PatternPart::Value,
+        };
+        let mut store = StateStore::default();
+        store.add_seed(seed.clone());
+        store.set_seed_source_hash(&seed, 0x0123_4567_89ab_cdef);
+        store.save(&root).unwrap();
+        let loaded = StateStore::load(&root);
+        assert_eq!(loaded.seed_source_hash(&seed), 0x0123_4567_89ab_cdef);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
