@@ -82,12 +82,11 @@ impl FluentEditorApp {
                     }
                 },
             );
-            if let Some(code) = chosen_source {
-                if let Some(project) = self.project.as_mut() {
-                    if let Err(e) = project.set_source_locale(&code) {
-                        self.error = Some(e.to_string());
-                    }
-                }
+            if let Some(code) = chosen_source
+                && let Some(project) = self.project.as_mut()
+                && let Err(e) = project.set_source_locale(&code)
+            {
+                self.error = Some(e.to_string());
             }
             if !saved_source {
                 ui.horizontal_wrapped(|ui| {

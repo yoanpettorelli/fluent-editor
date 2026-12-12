@@ -166,6 +166,7 @@ fn render(paths: &[PathBuf]) -> String {
     out
 }
 
+#[cfg(test)]
 fn parse(text: &str) -> Vec<PathBuf> {
     text.lines()
         .filter(|line| !line.trim().is_empty())

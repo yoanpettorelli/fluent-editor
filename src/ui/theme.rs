@@ -387,7 +387,7 @@ pub fn ellipsize(painter: &Painter, text: &str, font: &FontId, max_width: f32) -
     };
     let (mut lo, mut hi) = (0usize, chars.len());
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if width_of(&prefix_string(mid)) <= max_width {
             lo = mid;
         } else {

@@ -120,6 +120,31 @@ pub fn needs_source_prompt(project: &Project, dismissed: &HashSet<PathBuf>) -> b
         && !dismissed.contains(project.root())
 }
 
+/// (root, generation, selected file, target locale, rows)
+type RowsCacheEntry = (
+    PathBuf,
+    u64,
+    Option<PathBuf>,
+    Option<String>,
+    Vec<MessageRow>,
+);
+/// (root, generation, focus locale, locale stats, file stats)
+type OverviewCacheEntry = (
+    PathBuf,
+    u64,
+    String,
+    Vec<fluent_editor::project::LocaleStats>,
+    Vec<fluent_editor::project::FileStats>,
+);
+/// (root, generation, visible locales, file filter, rows)
+type TableCacheEntry = (
+    PathBuf,
+    u64,
+    Vec<String>,
+    Option<PathBuf>,
+    Vec<fluent_editor::project::TableRow>,
+);
+
 pub struct FluentEditorApp {
     pub project: Option<Project>,
     pub error: Option<String>,
@@ -136,33 +161,11 @@ pub struct FluentEditorApp {
     /// Generation-keyed cache of `all_rows()` (root, generation, file,
     /// locale) → rows. Recomputing validation + search text for every
     /// entry on every frame made large catalogs crawl.
-    pub rows_cache: std::cell::RefCell<
-        Option<(
-            PathBuf,
-            u64,
-            Option<PathBuf>,
-            Option<String>,
-            Vec<MessageRow>,
-        )>,
-    >,
+    pub rows_cache: std::cell::RefCell<Option<RowsCacheEntry>>,
     /// Generation-keyed cache for the overview statistics.
-    pub overview_cache: Option<(
-        PathBuf,
-        u64,
-        String,
-        Vec<fluent_editor::project::LocaleStats>,
-        Vec<fluent_editor::project::FileStats>,
-    )>,
+    pub overview_cache: Option<OverviewCacheEntry>,
     /// Generation-keyed cache for the multilingual table rows.
-    pub table_cache: std::cell::RefCell<
-        Option<(
-            PathBuf,
-            u64,
-            Vec<String>,
-            Option<PathBuf>,
-            Vec<fluent_editor::project::TableRow>,
-        )>,
-    >,
+    pub table_cache: std::cell::RefCell<Option<TableCacheEntry>>,
     pub view: View,
     /// Language whose per-file stats the dashboard shows.
     // Multilingual table view state.

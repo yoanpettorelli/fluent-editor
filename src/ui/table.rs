@@ -12,7 +12,7 @@
 //! [`super::layout::allocate_column_widths`] so the grid can never
 //! overlap itself.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     self, CornerRadius, FontFamily, FontId, Label, PopupCloseBehavior, ScrollArea, Sense, Stroke,
@@ -837,7 +837,7 @@ impl FluentEditorApp {
 fn current_cell_text(
     project: &fluent_editor::project::Project,
     locale: &str,
-    rel: &PathBuf,
+    rel: &Path,
     key: &EntryKey,
 ) -> String {
     let Some(entry) = project.file_for(locale, rel).and_then(|f| f.get_entry(key)) else {
