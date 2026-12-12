@@ -60,6 +60,9 @@ pub struct GithubUiState {
     source_choice: Option<String>,
     // Sync form.
     preview: Option<SyncPreview>,
+    /// Last preview/execute failure, shown inside the Sync dialog
+    /// (the sidebar notice is hidden behind the modal window).
+    sync_error: Option<String>,
     commit_message: String,
     open_pr: bool,
     draft_pr: bool,
@@ -100,6 +103,7 @@ impl GithubUiState {
             connect_validated_key: String::new(),
             source_choice: None,
             preview: None,
+            sync_error: None,
             commit_message: String::new(),
             open_pr: true,
             draft_pr: false,
@@ -114,6 +118,7 @@ impl GithubUiState {
     pub fn load_for_project(&mut self, root: &Path) {
         self.config = fluent_editor::github::config::load_config(root);
         self.preview = None;
+        self.sync_error = None;
         self.connect_info = None;
         self.connect_error = None;
         self.notice = None;
@@ -207,12 +212,15 @@ impl GithubUiState {
         resolve_token(&KeyringStore, session).0
     }
 
-    fn spawn<F>(&mut self, label: &str, ctx: &Context, work: F)
+    /// Start the single background job. Returns `false` (without
+    /// dropping the request silently) when a job is already
+    /// running — callers surface that in their dialog.
+    fn spawn<F>(&mut self, label: &str, ctx: &Context, work: F) -> bool
     where
         F: FnOnce() -> JobEvent + Send + 'static,
     {
         if self.job.is_some() {
-            return;
+            return false;
         }
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -225,6 +233,14 @@ impl GithubUiState {
             rx,
             label: label.to_string(),
         });
+        true
+    }
+
+    /// Record a sync failure where the user can see it: inside the
+    /// Sync dialog, plus the sidebar notice once it closes.
+    fn fail_sync(&mut self, message: String) {
+        self.sync_error = Some(message.clone());
+        self.set_notice(message, true);
     }
 
     fn set_notice(&mut self, message: String, error: bool) {
@@ -271,6 +287,62 @@ fn parse_owner_repo(owner: &str, repo: &str) -> (String, String) {
         return (o.to_string(), r.to_string());
     }
     (owner, repo)
+}
+
+const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new";
+
+/// Only plain https URLs may be handed to the OS opener.
+fn is_safe_http_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() > "https://".len()
+        && !url.chars().any(|c| c.is_whitespace() || (c as u32) < 0x20)
+}
+
+/// Open `url` in the system browser. `Context::open_url` alone is
+/// unreliable in this eframe configuration (no default features),
+/// so try the platform opener first and fall back to egui.
+pub(crate) fn open_external_url(ctx: &Context, url: &str) {
+    if !is_safe_http_url(url) {
+        return;
+    }
+    let opened = {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open").arg(url).spawn().is_ok()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("rundll32")
+                .arg("url.dll,FileProtocolHandler")
+                .arg(url)
+                .spawn()
+                .is_ok()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(url)
+                .spawn()
+                .is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    };
+    if !opened {
+        ctx.open_url(egui::OpenUrl::new_tab(url.to_string()));
+    }
+}
+
+/// Fold a fresh preview into the UI state: keep a commit message
+/// the user already edited, and clear any previous sync error.
+fn apply_preview_result(state: &mut GithubUiState, preview: SyncPreview) {
+    if state.commit_message.trim().is_empty() {
+        state.commit_message = preview.suggested_message.clone();
+    }
+    state.sync_error = None;
+    state.preview = Some(preview);
 }
 
 /// Folder an import creates/uses: `<parent>/<repo>`.
@@ -371,7 +443,7 @@ impl FluentEditorApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.github.job = None;
                 self.github
-                    .set_notice("GitHub job ended unexpectedly.".into(), true);
+                    .fail_sync("GitHub job ended unexpectedly.".into());
                 return;
             }
         };
@@ -388,15 +460,14 @@ impl FluentEditorApp {
                 self.github.connect_error = Some(message);
             }
             JobEvent::Preview(Ok(preview)) => {
-                self.github.commit_message = preview.suggested_message.clone();
-                self.github.preview = Some(preview);
+                apply_preview_result(&mut self.github, preview);
             }
             JobEvent::Preview(Err(message)) => {
-                self.github.set_notice(message, true);
+                self.github.fail_sync(message);
             }
             JobEvent::Execute(Ok(outcome)) => self.apply_outcome(outcome),
             JobEvent::Execute(Err(message)) => {
-                self.github.set_notice(message, true);
+                self.github.fail_sync(message);
             }
             JobEvent::Import(Ok(outcome)) => self.apply_import(outcome),
             JobEvent::Import(Err(message)) => {
@@ -474,7 +545,8 @@ impl FluentEditorApp {
             return;
         };
         self.github.connect_error = None;
-        self.github
+        let started = self
+            .github
             .spawn("Importing catalogs from GitHub…", ctx, move || {
                 let transport = HttpTransport::new(Some(token.clone()));
                 JobEvent::Import(
@@ -482,6 +554,9 @@ impl FluentEditorApp {
                         .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
                 )
             });
+        if !started {
+            self.github.connect_error = Some("A GitHub operation is already running.".into());
+        }
     }
 
     fn apply_outcome(&mut self, outcome: SyncOutcome) {
@@ -489,10 +564,9 @@ impl FluentEditorApp {
             return;
         };
         if self.is_dirty() && !outcome.downloads.is_empty() {
-            self.github.set_notice(
+            self.github.fail_sync(
                 "Downloads are ready but the project changed while syncing; files were not written. Sync again."
                     .into(),
-                true,
             );
             return;
         }
@@ -518,12 +592,9 @@ impl FluentEditorApp {
             }
         }
         if let Some(error) = write_error {
-            self.github.set_notice(
-                format!(
-                    "Sync pushed, but writing downloads failed: {error}. Sync again to finish."
-                ),
-                true,
-            );
+            self.github.fail_sync(format!(
+                "Sync pushed, but writing downloads failed: {error}. Sync again to finish."
+            ));
             return;
         }
 
@@ -543,16 +614,21 @@ impl FluentEditorApp {
             outcome.uploaded.len(),
             outcome.downloads.len()
         );
-        if let Some(pr) = &outcome.pr {
+        let pr_url = outcome.pr.as_ref().map(|pr| {
             summary.push_str(&format!(" PR #{} opened.", pr.number));
-            self.github.pr_url = Some(pr.html_url.clone());
-        }
-        self.github.set_notice(summary, false);
+            pr.html_url.clone()
+        });
         self.github.preview = Some(outcome.preview);
+        self.github.sync_error = None;
         self.github.show_sync = false;
         if !outcome.downloads.is_empty() {
+            // Reloading re-reads the project and resets GitHub UI
+            // state (including the notice) — restore the result
+            // afterwards so a successful sync is never silent.
             self.reload_now();
         }
+        self.github.set_notice(summary, false);
+        self.github.pr_url = pr_url;
     }
 
     fn github_request(&self) -> Result<SyncRequest, String> {
@@ -594,7 +670,8 @@ impl FluentEditorApp {
             return;
         };
         self.github.connect_error = None;
-        self.github
+        let started = self
+            .github
             .spawn("Validating and discovering…", ctx, move || {
                 let transport = HttpTransport::new(Some(token.clone()));
                 JobEvent::Connect(
@@ -602,29 +679,32 @@ impl FluentEditorApp {
                         .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
                 )
             });
+        if !started {
+            self.github.connect_error = Some("A GitHub operation is already running.".into());
+        }
     }
 
     fn start_preview(&mut self, ctx: &Context) {
         if self.project_dirty_for_sync() {
             self.github
-                .set_notice("Save all files first, then sync.".into(), true);
+                .fail_sync("Save all files first, then refresh the preview.".into());
             return;
         }
         let request = match self.github_request() {
             Ok(r) => r,
             Err(e) => {
-                self.github.set_notice(e, true);
+                self.github.fail_sync(e);
                 return;
             }
         };
         let Some(token) = self.github.resolved_token() else {
-            self.github.set_notice(
-                "No GitHub token available. Open Connect… to add one.".into(),
-                true,
-            );
+            self.github
+                .fail_sync("No GitHub token available. Open Connect… to add one.".into());
             return;
         };
-        self.github
+        self.github.sync_error = None;
+        let started = self
+            .github
             .spawn("Fetching preview from GitHub…", ctx, move || {
                 let transport = HttpTransport::new(Some(token.clone()));
                 JobEvent::Preview(
@@ -632,42 +712,53 @@ impl FluentEditorApp {
                         .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
                 )
             });
+        if !started {
+            self.github
+                .fail_sync("A GitHub operation is already running.".into());
+        }
     }
 
     fn start_execute(&mut self, ctx: &Context) {
         if self.project_dirty_for_sync() {
             self.github
-                .set_notice("Save all files first, then sync.".into(), true);
+                .fail_sync("Save all files first, then sync.".into());
             return;
         }
         let fingerprint = match self.github.preview.as_ref() {
             Some(p) => p.fingerprint.clone(),
-            None => return,
+            None => {
+                self.github
+                    .fail_sync("Refresh the preview before syncing.".into());
+                return;
+            }
         };
         let request = match self.github_request() {
             Ok(r) => r,
             Err(e) => {
-                self.github.set_notice(e, true);
+                self.github.fail_sync(e);
                 return;
             }
         };
         let Some(token) = self.github.resolved_token() else {
-            self.github.set_notice(
-                "No GitHub token available. Open Connect… to add one.".into(),
-                true,
-            );
+            self.github
+                .fail_sync("No GitHub token available. Open Connect… to add one.".into());
             return;
         };
         let message = self.github.commit_message.clone();
         let open_pr = self.github.open_pr;
         let draft = self.github.draft_pr;
-        self.github.spawn("Syncing with GitHub…", ctx, move || {
+        self.github.sync_error = None;
+        let started = self.github.spawn("Syncing with GitHub…", ctx, move || {
             let transport = HttpTransport::new(Some(token.clone()));
             JobEvent::Execute(
                 execute_sync(&transport, &request, &fingerprint, &message, open_pr, draft)
                     .map_err(|e| fluent_editor::github::auth::redact(&e.to_string(), &token)),
             )
         });
+        if !started {
+            self.github
+                .fail_sync("A GitHub operation is already running.".into());
+        }
     }
 
     fn project_dirty_for_sync(&self) -> bool {
@@ -724,6 +815,7 @@ impl FluentEditorApp {
     }
 
     pub fn open_sync(&mut self, ctx: &Context) {
+        self.github.sync_error = None;
         self.github.show_sync = true;
         self.github.show_connect = false;
         self.github.show_import = false;
@@ -903,9 +995,7 @@ impl FluentEditorApp {
                             .desired_width(280.0),
                     );
                     if ui.button("Create token ↗").clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(
-                            "https://github.com/settings/personal-access-tokens/new",
-                        ));
+                        open_external_url(ctx, TOKEN_URL);
                     }
                 });
                 ui.checkbox(
@@ -1077,9 +1167,7 @@ impl FluentEditorApp {
                             .desired_width(280.0),
                     );
                     if ui.button("Create token ↗").clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(
-                            "https://github.com/settings/personal-access-tokens/new",
-                        ));
+                        open_external_url(ctx, TOKEN_URL);
                     }
                 });
                 ui.checkbox(
@@ -1192,28 +1280,57 @@ impl FluentEditorApp {
             .show(ctx, |ui| {
                 ui.set_min_width(460.0);
                 ui.set_max_width(560.0);
+                if let Some(error) = &self.github.sync_error {
+                    ui.label(RichText::new(error.clone()).color(MISSING).size(12.5));
+                    ui.add_space(4.0);
+                }
                 let Some(preview) = self.github.preview.clone() else {
-                    ui.label("No preview yet — refresh to compare with GitHub.");
-                    if ui
-                        .add(egui::Button::new("Refresh preview").small().fill(ACCENT))
-                        .clicked()
-                    {
-                        refresh = true;
+                    if let Some(job) = &self.github.job {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(text(job.label.clone(), 12.5, MUTED));
+                        });
+                    } else if self.project_dirty_for_sync() {
+                        ui.label(text(
+                            "Save all files first, then refresh the preview.",
+                            12.5,
+                            MUTED,
+                        ));
+                    } else {
+                        ui.label(text("No preview yet.", 12.5, MUTED));
+                        if ui
+                            .add(egui::Button::new("Refresh preview").small().fill(ACCENT))
+                            .clicked()
+                        {
+                            refresh = true;
+                        }
                     }
                     return;
                 };
                 ui.label(semi(
                     format!(
-                        "{}/{} → {} · branch {} · {}",
+                        "{}/{} → {}",
                         preview.target.upstream_owner,
                         preview.target.upstream_repo,
-                        preview.target.kind.label(),
+                        preview.target.kind.label()
+                    ),
+                    13.0,
+                    INK,
+                ));
+                ui.label(text(
+                    format!(
+                        "Branch: {} · Base: {}",
                         preview.branch,
-                        preview.policy.describe()
+                        preview
+                            .config
+                            .base_branch
+                            .as_deref()
+                            .unwrap_or("(default branch)")
                     ),
                     12.5,
                     INK,
                 ));
+                ui.label(text(preview.policy.describe(), 12.0, MUTED));
                 if self.project_dirty_for_sync() {
                     ui.label(
                         RichText::new("Save all files first, then sync.")
@@ -1222,6 +1339,14 @@ impl FluentEditorApp {
                     );
                 }
                 ui.add_space(4.0);
+                if preview.uploads.is_empty()
+                    && preview.downloads.is_empty()
+                    && preview.merges.is_empty()
+                    && preview.deletions.is_empty()
+                    && preview.conflicts.is_empty()
+                {
+                    ui.label(semi("Already up to date — no files to publish.", 12.5, INK));
+                }
                 preview_group(ui, "Upload", &preview.uploads);
                 preview_group(ui, "Download", &preview.downloads);
                 preview_group(ui, "Clean merges", &preview.merges);
@@ -1476,5 +1601,82 @@ mod tests {
         // A second import into the same (now non-empty) folder refuses.
         assert!(write_import(&target, &outcome).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spawn_while_busy_is_reported_not_silently_dropped() {
+        let mut state = GithubUiState::new();
+        let ctx = Context::default();
+        let started = state.spawn("first job", &ctx, || JobEvent::Preview(Err("x".into())));
+        assert!(started);
+        let second = state.spawn("second job", &ctx, || JobEvent::Preview(Err("y".into())));
+        assert!(!second, "busy spawn must be observable to the caller");
+        assert_eq!(state.job.as_ref().unwrap().label, "first job");
+    }
+
+    #[test]
+    fn external_urls_must_be_plain_https() {
+        assert!(is_safe_http_url(TOKEN_URL));
+        assert!(is_safe_http_url("https://github.com/acme/app/pull/3"));
+        assert!(!is_safe_http_url("http://github.com/acme/app"));
+        assert!(!is_safe_http_url("https://github.com/a b"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn preview_result_preserves_edited_commit_message_and_clears_error() {
+        use fluent_editor::github::config::ResolvedLayout;
+        use fluent_editor::github::sync::{ResolvedTarget, TargetKind};
+        let mut state = GithubUiState::new();
+        state.commit_message = "my custom message".into();
+        state.sync_error = Some("boom".into());
+        let preview = SyncPreview {
+            config: RemoteConfig::new("acme", "app"),
+            layout: ResolvedLayout {
+                directory: String::new(),
+                locales_root_rel: "locales".into(),
+                single_locale: false,
+            },
+            discovered: DiscoveredLayout {
+                directory: String::new(),
+                locales_root_rel: "locales".into(),
+                single_locale: false,
+                locales: vec!["en-US".into(), "fr".into()],
+                catalogs: vec!["app.ftl".into()],
+                source_suggestion: "en-US".into(),
+            },
+            source_locale: "en-US".into(),
+            policy: SharedPolicy {
+                shared_metadata: false,
+                source: PolicySource::DefaultLocal,
+            },
+            target: ResolvedTarget {
+                upstream_owner: "acme".into(),
+                upstream_repo: "app".into(),
+                target_owner: "acme".into(),
+                target_repo: "app".into(),
+                kind: TargetKind::Direct,
+                username: "maira".into(),
+                permission: Some("write".into()),
+            },
+            branch: "fluent-editor/translations".into(),
+            branch_existed: true,
+            uploads: vec!["locales/fr/app.ftl".into()],
+            downloads: Vec::new(),
+            merges: Vec::new(),
+            deletions: Vec::new(),
+            unchanged: 1,
+            conflicts: Vec::new(),
+            skipped: Vec::new(),
+            other_locale_changes: Vec::new(),
+            suggested_message: "Translations: update fr".into(),
+            fingerprint: "fp".into(),
+            rate_limit: None,
+        };
+        apply_preview_result(&mut state, preview);
+        assert_eq!(state.commit_message, "my custom message");
+        assert!(state.sync_error.is_none());
+        assert!(state.preview.is_some());
     }
 }

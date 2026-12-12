@@ -293,7 +293,7 @@ impl FluentEditorApp {
                     .add(egui::Button::new(semi("Open pull request ↗", 11.5, ACCENT)).small())
                     .clicked()
             {
-                ctx.open_url(egui::OpenUrl::new_tab(url));
+                super::github::open_external_url(&ctx, &url);
             }
         }
     }
