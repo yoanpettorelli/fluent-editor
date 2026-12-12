@@ -1,8 +1,8 @@
 //! Fluent Editor core library.
 //!
 //! This crate intentionally contains no GUI code: catalog parsing,
-//! validation, project discovery and safe saving live here so they can be
-//! tested (and later reused by Git/GitHub integration) without a window.
+//! validation, project discovery, safe saving and the optional GitHub
+//! sync live here so they can be tested without a window.
 //! The binary in `src/main.rs` is a thin egui/eframe shell on top of it.
 
 pub mod catalog;

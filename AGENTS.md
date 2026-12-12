@@ -4,22 +4,30 @@
 
 Fluent Editor is a free, local-first desktop editor for Mozilla Fluent
 (`.ftl`) translation catalogs: Rust + egui/eframe on wgpu +
-`fluent-syntax`. No server, database, network calls, Electron, GitHub
-integration, or translation APIs — keep it that way unless a task
-explicitly says otherwise. The catalog/project layers are deliberately
-UI-independent so Git/GitHub support can be added later on top.
+`fluent-syntax`. Core editing is fully offline: no server, database,
+Electron, or translation APIs. The only network code is the optional,
+explicitly user-triggered GitHub sync behind the `github` Cargo
+feature (`src/github/`, manual only, never in the background) —
+distributed binaries are built with it enabled, default `cargo build`
+is not. The catalog/project layers are deliberately UI-independent.
 
 ## Build & verify (always run before committing)
 
 ```sh
 cargo fmt --all
-cargo clippy --all-targets --features screenshot -- -D warnings
+cargo clippy --all-targets --features screenshot,github -- -D warnings
 cargo test
-cargo build --release
+cargo test --features github
+cargo build --release --features github     # release/CI configuration
 ```
 
-MSRV: `rust-version = 1.95` in `Cargo.toml` — do not use newer std APIs
-(Clippy's `incompatible_msrv` lint is part of `-D warnings`).
+The toolchain is pinned to 1.95 in `rust-toolchain.toml` (CI installs
+exactly that, which also keeps `Swatinem/rust-cache` keys stable
+across runs — don't float on `stable`). MSRV: `rust-version = 1.95`
+in `Cargo.toml` — do not use newer std APIs (Clippy's
+`incompatible_msrv` lint is part of `-D warnings`). Bump the pin, the
+MSRV, and the lockfile together, only after verifying the whole
+matrix above on the new toolchain.
 
 Regenerate the README screenshot (needs a display or GPU readback):
 
@@ -50,17 +58,26 @@ Single crate, two targets:
     untranslated-seed records (`.fluent-editor/state.tsv`), and
     approvals as deterministic per-catalog JSON files next to each
     catalog (`app.ftl` → `app.approvals.json`, message-ID-keyed
-    source/translation hashes, schema-versioned for future GitHub
-    sync — no timestamps/absolute paths). Stable FNV-1a hashing (never
+    source/translation hashes, schema-versioned — no
+    timestamps/absolute paths). Stable FNV-1a hashing (never
     `DefaultHasher` — its output may change across Rust versions),
     lenient hand-rolled JSON parsing, legacy TSV approval migration.
+  - `src/github/` — optional GitHub sync (`--features github` only):
+    connection config/state (`.fluent-editor/github*.json`, never
+    synced), layout/policy discovery, REST transport, three-way
+    planning/merge, direct/fork push + PRs, import. See
+    `docs/GITHUB_INTEGRATION.md`.
 - **`src/main.rs` + `src/ui/` → binary (egui front-end)**
   - CLI parsing (`--project`, positional dir, `--help/--version`), then
     `eframe::run_native` with the wgpu renderer (no glow feature).
+    The window icon comes from `assets/icons/fluent-editor-256.png`
+    and the Wayland app id is `fluent-editor` (matches the Linux
+    `.desktop` file).
   - `app.rs` state/layout/actions, `sidebar.rs`, `editor.rs` (detailed
     editor, keeps approval controls), `table.rs` (multilingual table),
     `overview.rs` (statistics), `layout.rs` (column allocation),
-    `dialogs.rs`, `theme.rs`.
+    `dialogs.rs`, `theme.rs`, `github.rs` (GitHub dialogs/jobs),
+    `recent.rs` (welcome-screen recent projects).
 
 Keep new catalog/project behavior in the library and cover it with tests
 there (`tests/project.rs` uses temp dirs; unit tests live next to the
@@ -90,8 +107,12 @@ don't reimplement catalog logic in widgets.
 5. **No panics on user data.** Catalogs are user input: parse errors,
    invalid UTF-8, weird layouts etc. must become errors/diagnostics,
    not `unwrap()`s. (Unit tests may unwrap.)
-6. **No network/secrets.** Nothing phones home; the screenshot feature
-   is the only optional extra and is off by default.
+6. **No network/secrets outside explicit GitHub sync.** Nothing
+   phones home and nothing runs in the background; the only network
+   code is the `github` feature's manual sync/import, and tokens live
+   only in the env var, the OS keychain, or the session — never in
+   project files, logs, commits, or PRs. The screenshot feature is
+   docs-only and off by default.
 7. **Review state lives outside the catalogs.** Approvals go in
    per-catalog `*.approvals.json` files (via `metadata.rs`), seeds in
    `.fluent-editor/state.tsv` — never into `.ftl` files. An approval
@@ -122,6 +143,36 @@ don't reimplement catalog logic in widgets.
   with `.show(ui, …)` (not `SidePanel`/`TopBottomPanel`/`show_inside`).
   `ui.columns` panics inside a horizontal layout with negative width —
   the message list is its own panel for this reason.
+
+## Packaging & releasing
+
+- Icons: `assets/icons/fluent-editor.svg` is the source of truth;
+  PNG/ICO/ICNS are derived from it — regenerate, don't hand-edit the
+  rasters. Templates live in `packaging/` (`macos/Info.plist` with a
+  `__VERSION__` token, `linux/fluent-editor.desktop`,
+  `windows/fluent-editor.rc` compiled by `build.rs` via
+  `embed-resource`, a no-op off Windows).
+- Release archives are assembled by `scripts/package_release.py`
+  (stdlib only): macOS `.app` bundle in a `.zip`, Windows `.zip`,
+  Linux `.tar.gz` with `.desktop` + icons; every archive carries
+  `LICENSE`, `THIRD_PARTY_LICENSES.md`, `README.md`, `CHANGELOG.md`
+  and the bundled-font license texts. Artifacts are unsigned and
+  not notarized — the README says so and explains the first-launch
+  prompts.
+- Releases are manual only: `.github/workflows/release.yml`
+  (`workflow_dispatch` with a tag) verifies the tag matches
+  `Cargo.toml` and `CHANGELOG.md`, builds macOS Universal
+  (aarch64+x86_64, `lipo`, ad-hoc codesigned), Windows x64 and
+  Linux x64 with `--features github`, and publishes one draft
+  release with all archives plus `SHA256SUMS.txt`. Never tag or
+  publish unless explicitly asked.
+- Caching: both workflows use `Swatinem/rust-cache` with a stable,
+  version-independent `shared-key` — `dev-test` for CI, `release`
+  for releases — so PR/CI and release compilations don't pollute
+  each other, while every release reuses the previous release's
+  compatible cache. Keep the keys stable when editing workflows.
+- When dependencies change, regenerate `THIRD_PARTY_LICENSES.md`
+  (`python3 scripts/generate-third-party-licenses.py`).
 
 ## Commits
 
