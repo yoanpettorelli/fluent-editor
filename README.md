@@ -1,6 +1,8 @@
 # Fluent Editor
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/fluent-editor/fluent-editor/ci.yml?branch=main)](https://github.com/fluent-editor/fluent-editor/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/fluent-editor/fluent-editor)](https://github.com/fluent-editor/fluent-editor/releases)
 
 A free, open-source, **local-first desktop editor for Mozilla Fluent
 (`.ftl`) translation catalogs**, written in Rust with
@@ -8,9 +10,11 @@ A free, open-source, **local-first desktop editor for Mozilla Fluent
 (rendered via [wgpu](https://github.com/gfx-rs/wgpu)) and
 [`fluent-syntax`](https://crates.io/crates/fluent-syntax).
 
-No server, no database, no account, no network calls: you open a folder
-on your own machine and edit. Your catalogs stay exactly where they are,
-in exactly the format they already have.
+No server, no database, no account: you open a folder on your own
+machine and edit — core editing never touches the network.
+(Distributed binaries also include an optional, manual GitHub sync
+that only runs when you ask it to; see Features.) Your catalogs stay
+exactly where they are, in exactly the format they already have.
 
 ![Fluent Editor](assets/screenshot.png)
 
@@ -53,7 +57,8 @@ in exactly the format they already have.
   source** counts as untranslated until explicitly approved — use
   **Keep source text & approve** for strings that are intentionally
   the same in every locale.
-- **Optional GitHub sync** (`--features github`, off by default) —
+- **Optional GitHub sync** (included in distributed binaries; enable
+  with `--features github` when building from source) —
   manual sync with a public/private repository through the GitHub
   API, no clone: maintainers push a persistent shared or
   per-language branch and open a PR directly; contributors push to
@@ -88,7 +93,51 @@ in exactly the format they already have.
   - a rendered file is re-parsed and verified before writing — if
     anything would be lost, the save is refused instead.
 
-## Try it
+## Install
+
+Download the archive for your platform from
+[GitHub Releases](https://github.com/fluent-editor/fluent-editor/releases)
+and verify it against the attached `SHA256SUMS.txt`
+(`sha256sum --check SHA256SUMS.txt` on Linux/macOS; on Windows,
+compare `Get-FileHash <file>` with the listed digest). Every archive
+contains the `LICENSE`, `THIRD_PARTY_LICENSES.md`, this README and
+`CHANGELOG.md`.
+
+- **macOS** (Apple Silicon + Intel, Universal):
+  `fluent-editor-<version>-macos-universal.zip` — unzip and move
+  **Fluent Editor.app** to your Applications folder.
+- **Windows x64**: `fluent-editor-<version>-windows-x64.zip` —
+  unzip and run `fluent-editor.exe`.
+- **Linux x64**: `fluent-editor-<version>-linux-x64.tar.gz` —
+  extract and run `./fluent-editor`. For desktop-menu integration
+  (binary on your `PATH`), install the bundled `.desktop` entry and
+  icons:
+
+  ```sh
+  tar xzf fluent-editor-<version>-linux-x64.tar.gz
+  cd fluent-editor-<version>-linux-x64
+  install -Dm755 fluent-editor ~/.local/bin/fluent-editor
+  install -Dm644 share/applications/fluent-editor.desktop \
+      ~/.local/share/applications/fluent-editor.desktop
+  install -Dm644 share/icons/hicolor/scalable/apps/fluent-editor.svg \
+      ~/.local/share/icons/hicolor/scalable/apps/fluent-editor.svg
+  install -Dm644 share/icons/hicolor/512x512/apps/fluent-editor.png \
+      ~/.local/share/icons/hicolor/512x512/apps/fluent-editor.png
+  ```
+
+  The Linux binary links against Wayland/X11 client libraries; on
+  Debian/Ubuntu: `sudo apt install libwayland-client0 libx11-6
+  libxkbcommon0 libxkbcommon-x11-0` (usually already present on a
+  desktop system).
+
+> **First-launch warnings:** release binaries are unsigned (macOS:
+> ad-hoc signed, not notarized; Windows: no code-signing
+> certificate), so the OS may warn on first launch. On macOS,
+> right-click **Fluent Editor.app → Open → Open** (or run
+> `xattr -dr com.apple.quarantine "Fluent Editor.app"`). On Windows,
+> choose **More info → Run anyway** in the SmartScreen prompt.
+
+## Try the sample project
 
 ```sh
 cargo run -- sample-project
@@ -132,14 +181,18 @@ Shortcuts: `Ctrl/⌘S` save all, `Ctrl/⌘O` open project.
 
 ## Build from source
 
-Requires Rust ≥ 1.95 (stable toolchain with `rustfmt` + `clippy` for
-development).
+Requires Rust 1.95 — the exact toolchain is pinned in
+`rust-toolchain.toml`, and rustup selects it automatically in this
+directory (`rustup toolchain install` installs it plus `rustfmt` +
+`clippy`).
 
 ```sh
-cargo build --release        # binary: target/release/fluent-editor
+cargo build --release                     # binary: target/release/fluent-editor
+cargo build --release --features github   # configuration of distributed binaries
 cargo fmt --all
-cargo clippy --all-targets --features screenshot -- -D warnings
+cargo clippy --all-targets --features screenshot,github -- -D warnings
 cargo test
+cargo test --features github
 ```
 
 On Linux you additionally need the native libraries winit links
@@ -181,8 +234,16 @@ src/
     overview.rs     overview headline, tiles and per-file progress
     layout.rs       column-width allocation shared by table/overview
     dialogs.rs      new-language, source-picker & confirmation modals
+    github.rs       GitHub connect/sync/import dialogs (feature-gated)
+    recent.rs       welcome-screen recent projects
   main.rs           CLI + eframe startup (wgpu renderer)
 ```
+
+Release packaging lives outside `src/`: app icons in `assets/icons/`,
+per-platform templates in `packaging/` (compiled into the Windows
+executable by `build.rs`), and `scripts/package_release.py`, which
+assembles the macOS `.app`, Windows and Linux archives. See
+[AGENTS.md](AGENTS.md).
 
 Status definitions:
 
@@ -203,8 +264,9 @@ they are usually identical across locales by design.
   remembered choice you pick the source locale (heuristic suggestion
   preselected), and it's remembered in `.fluent-editor/project.meta`
   afterwards (changeable anytime in the sidebar).
-- GitHub sync is optional and manual (`--features github`): it needs
-  a fine-grained token stored in your OS keychain, saved-clean files,
+- GitHub sync is optional and manual (built into distributed
+  binaries; `--features github` from source): it needs a
+  fine-grained token stored in your OS keychain, saved-clean files,
   and never runs in the background. No translation APIs.
 - Very large catalogs (tens of thousands of messages in one file) are
   not virtualized yet.
@@ -214,19 +276,27 @@ they are usually identical across locales by design.
 
 ## Contributing
 
-Issues and pull requests are welcome. Before sending a change, please
-run:
+Issues and pull requests are welcome — see
+[CONTRIBUTING.md](CONTRIBUTING.md) for setup and guidelines. Before
+sending a change, please run:
 
 ```sh
 cargo fmt --all
-cargo clippy --all-targets --features screenshot -- -D warnings
+cargo clippy --all-targets --features screenshot,github -- -D warnings
 cargo test
+cargo test --features github
 cargo build --release
 ```
 
 See [AGENTS.md](AGENTS.md) for architecture notes and the invariants
-(the most important one: never lose a translator's existing text).
+(the most important one: never lose a translator's existing text),
+[CHANGELOG.md](CHANGELOG.md) for release notes, and
+[SECURITY.md](SECURITY.md) for how to report vulnerabilities
+(privately, please).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Third-party Rust dependencies and the
+bundled Inter / JetBrains Mono fonts (SIL Open Font License 1.1) are
+listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md); the font
+license texts ship inside every release archive.

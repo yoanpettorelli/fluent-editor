@@ -1,7 +1,8 @@
 # GitHub integration
 
-**Status:** Implemented in `src/github/` behind the off-by-default
-`github` Cargo feature (`cargo run --features github`), with the
+**Status:** Implemented in `src/github/` behind the `github` Cargo
+feature (`cargo run --features github` from source; off by default
+there, but enabled in all distributed release binaries), with the
 minimal egui front-end in `src/ui/github.rs` and regression tests
 in `tests/github.rs`. This document was revised before coding to
 cover maintainers *and* external contributors; §13 records what
