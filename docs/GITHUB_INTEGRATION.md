@@ -238,7 +238,19 @@ picker, a destination parent folder — the project is created as
 if writing fails — then Import, which downloads only the scoped
 catalogs, writes the local config/state, and opens the folder).
 No new views, no shortcuts, no polling: sync/import is manual, and
-with the feature disabled the UI is exactly as before.
+with the feature disabled the UI is exactly as before. All dialogs
+(the GitHub ones and the app's own modals) share the themed
+components in `src/ui/theme.rs` (`dialog_window`,
+`primary_button`/`secondary_button`/`danger_button`/`ghost_button`,
+`text_input`/`password_input`, `styled_combo`, `field_label`,
+`error_label`/`muted_label`, `job_row`). Sync failures are shown
+inside the Sync dialog (not only in the sidebar behind it), the
+preview shows spinner/loading from the moment it is requested,
+Refresh is disabled while a job runs, and the preview header names
+the target repository, branch, and base before anything is
+published. External links (Create token, PR links) go through
+`open_external_url`, which uses the platform opener
+(`open`/`xdg-open`/`rundll32`) with an egui fallback.
 
 ## 11. Code layout
 
