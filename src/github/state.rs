@@ -50,13 +50,23 @@ pub fn state_path(root: &Path) -> PathBuf {
 }
 
 pub fn load_state(root: &Path) -> SyncState {
-    let Ok(text) = std::fs::read_to_string(state_path(root)) else {
+    if crate::metadata::metadata_dir_is_symlink(root) {
+        return SyncState::new();
+    }
+    let Some(text) =
+        crate::metadata::read_capped_text(&state_path(root), crate::metadata::MAX_METADATA_BYTES)
+    else {
         return SyncState::new();
     };
     serde_json::from_str(&text).unwrap_or_else(|_| SyncState::new())
 }
 
 pub fn save_state(root: &Path, state: &SyncState) -> GithubResult<()> {
+    if crate::metadata::metadata_dir_is_symlink(root) {
+        return Err(GithubError::Io(
+            "metadata directory is a symlink; refusing to write through it".to_string(),
+        ));
+    }
     let mut state = state.clone();
     state.version = STATE_VERSION;
     let mut text = serde_json::to_string_pretty(&state).unwrap_or_default();

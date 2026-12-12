@@ -38,6 +38,10 @@ pub struct RepoInfo {
     pub maintain: bool,
     pub push: bool,
     pub pull: bool,
+    /// `parent.full_name` for forks (`owner/repo` of the upstream this
+    /// repository forks), used to verify an existing fork really is a
+    /// fork of the requested upstream before pushing to it.
+    pub parent_full_name: Option<String>,
 }
 
 impl RepoInfo {
@@ -198,9 +202,20 @@ impl HttpTransport {
 
     /// Transport against a non-default API base (tests against a
     /// local HTTP server; production always uses api.github.com).
+    /// Plain-HTTP bases are honored only for loopback hosts: a
+    /// non-loopback `http://` base would send the bearer token in
+    /// cleartext, so it falls back to the pinned HTTPS API base.
+    /// (HTTPS to a GitHub Enterprise host remains allowed.)
     pub fn with_base_url(token: Option<String>, base_url: impl Into<String>) -> Self {
         let mut transport = Self::new(token);
-        transport.base_url = base_url.into().trim_end_matches('/').to_string();
+        let url = base_url.into();
+        let url = url.trim_end_matches('/');
+        let loopback = url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]");
+        if url.starts_with("https://") || loopback {
+            transport.base_url = url.to_string();
+        }
         transport
     }
 
@@ -317,7 +332,26 @@ impl HttpTransport {
         let mut response = sent?;
         self.note_rate_limit(&response);
         let status = response.status().as_u16();
-        let text = response.body_mut().read_to_string().unwrap_or_default();
+        // Bounded body read: a hostile or broken endpoint must not be
+        // able to exhaust memory with an unbounded response (blob
+        // payloads of the largest allowed files need ~34 MiB base64;
+        // 64 MiB leaves headroom for tree listings).
+        const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+        let text = {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let _ = response
+                .body_mut()
+                .as_reader()
+                .take(MAX_RESPONSE_BYTES + 1)
+                .read_to_end(&mut buf);
+            if buf.len() as u64 > MAX_RESPONSE_BYTES {
+                return Err(GithubError::Transport(self.scrub(&format!(
+                    "API response exceeds the {MAX_RESPONSE_BYTES}-byte limit"
+                ))));
+            }
+            String::from_utf8(buf).unwrap_or_default()
+        };
         let message = json_message(&text);
         let remaining_zero = self
             .rate
@@ -623,10 +657,27 @@ impl GitHubTransport for HttpTransport {
         upstream_repo: &str,
         username: &str,
     ) -> GithubResult<RepoInfo> {
-        if let Ok(info) = self.get_repo(username, upstream_repo)
-            && info.fork
-        {
-            return Ok(info);
+        let upstream_full = format!("{upstream_owner}/{upstream_repo}");
+        let belongs = |info: &RepoInfo| {
+            info.fork
+                && info
+                    .parent_full_name
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&upstream_full))
+        };
+        if let Ok(info) = self.get_repo(username, upstream_repo) {
+            if belongs(&info) {
+                return Ok(info);
+            }
+            if info.fork {
+                // A same-name repository exists but is a fork of
+                // something else (or its parent can't be verified):
+                // pushing translation branches into it would be wrong.
+                return Err(GithubError::Unsupported(format!(
+                    "{username}/{upstream_repo} exists but is not a fork of {upstream_full}; \
+                     rename or delete it, or choose a different fork target"
+                )));
+            }
         }
         let path = format!(
             "/repos/{}/{}/forks",
@@ -636,12 +687,20 @@ impl GitHubTransport for HttpTransport {
         let v = self.request_json("POST", &path, Some(&serde_json::json!({})), false)?;
         let created = parse_repo(&v);
         for _ in 0..5 {
-            if let Ok(info) = self.get_repo(username, upstream_repo) {
+            if let Ok(info) = self.get_repo(username, upstream_repo)
+                && belongs(&info)
+            {
                 return Ok(info);
             }
             std::thread::sleep(Duration::from_millis(300));
         }
-        Ok(created)
+        if belongs(&created) {
+            return Ok(created);
+        }
+        Err(GithubError::Unsupported(format!(
+            "fork of {upstream_full} under {username} could not be verified \
+             as belonging to the upstream repository"
+        )))
     }
 
     fn list_open_prs(&self, owner: &str, repo: &str, head: &str) -> GithubResult<Vec<PrInfo>> {
@@ -695,6 +754,12 @@ fn parse_repo(v: &serde_json::Value) -> RepoInfo {
         name: str_field(v, "name"),
         default_branch: str_field(v, "default_branch"),
         fork: v.get("fork").and_then(|f| f.as_bool()).unwrap_or(false),
+        parent_full_name: v
+            .get("parent")
+            .and_then(|p| p.get("full_name"))
+            .and_then(|f| f.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         admin: perm("admin"),
         maintain: perm("maintain"),
         push: perm("push"),

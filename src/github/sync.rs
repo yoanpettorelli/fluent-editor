@@ -146,6 +146,18 @@ fn sha256_check(sha: &str, what: &str) -> GithubResult<()> {
 
 /// Fetch all entries of a commit tree, walking subtrees when the
 /// recursive listing is truncated.
+/// Budgets for tree walking: depth alone does not bound a crafted or
+/// pathological tree (breadth × requests is the exhaustion vector).
+const MAX_TREE_ENTRIES: usize = 500_000;
+const MAX_TREE_REQUESTS: usize = 10_000;
+/// Total-bytes budget for one import/download staging pass.
+const MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
+
+struct TreeBudget {
+    entries: usize,
+    requests: usize,
+}
+
 fn fetch_tree_entries<T: GitHubTransport>(
     transport: &T,
     owner: &str,
@@ -154,11 +166,29 @@ fn fetch_tree_entries<T: GitHubTransport>(
 ) -> GithubResult<Vec<RemoteEntry>> {
     let info = transport.get_tree(owner, repo, commit_sha, true)?;
     if !info.truncated {
+        if info.entries.len() > MAX_TREE_ENTRIES {
+            return Err(GithubError::Unsupported(
+                "repository tree exceeds the entry budget".into(),
+            ));
+        }
         return Ok(info.entries);
     }
     let root_tree = transport.get_commit_tree(owner, repo, commit_sha)?;
     let mut out = Vec::new();
-    walk_tree(transport, owner, repo, &root_tree, "", &mut out, 0)?;
+    let mut budget = TreeBudget {
+        entries: 0,
+        requests: 0,
+    };
+    walk_tree(
+        transport,
+        owner,
+        repo,
+        &root_tree,
+        "",
+        &mut out,
+        0,
+        &mut budget,
+    )?;
     Ok(out)
 }
 
@@ -170,10 +200,17 @@ fn walk_tree<T: GitHubTransport>(
     prefix: &str,
     out: &mut Vec<RemoteEntry>,
     depth: usize,
+    budget: &mut TreeBudget,
 ) -> GithubResult<()> {
     if depth > 32 {
         return Err(GithubError::Unsupported(
             "repository tree is nested too deeply".into(),
+        ));
+    }
+    budget.requests += 1;
+    if budget.requests > MAX_TREE_REQUESTS || budget.entries > MAX_TREE_ENTRIES {
+        return Err(GithubError::Unsupported(
+            "repository tree exceeds the traversal budget".into(),
         ));
     }
     let info = transport.get_tree(owner, repo, tree_sha, false)?;
@@ -184,8 +221,23 @@ fn walk_tree<T: GitHubTransport>(
             format!("{prefix}/{}", entry.path)
         };
         if entry.kind == "tree" {
-            walk_tree(transport, owner, repo, &entry.sha, &path, out, depth + 1)?;
+            walk_tree(
+                transport,
+                owner,
+                repo,
+                &entry.sha,
+                &path,
+                out,
+                depth + 1,
+                budget,
+            )?;
         } else {
+            budget.entries += 1;
+            if budget.entries > MAX_TREE_ENTRIES {
+                return Err(GithubError::Unsupported(
+                    "repository tree exceeds the entry budget".into(),
+                ));
+            }
             out.push(RemoteEntry { path, ..entry });
         }
     }
@@ -199,6 +251,15 @@ fn fetch_text<T: GitHubTransport>(
     entry: &RemoteEntry,
 ) -> GithubResult<String> {
     let bytes = transport.get_blob_bytes(owner, repo, &entry.sha)?;
+    // The manifest size check trusts the tree's size field; enforce the
+    // same cap on the bytes actually received.
+    if bytes.len() as u64 > manifest::MAX_FILE_BYTES {
+        return Err(GithubError::Integrity(format!(
+            "{}: remote file exceeds the {}-byte sync limit",
+            entry.path,
+            manifest::MAX_FILE_BYTES
+        )));
+    }
     if blob_sha1(&bytes) != entry.sha {
         return Err(GithubError::Integrity(format!(
             "{}: downloaded content does not match its blob SHA",
@@ -241,6 +302,9 @@ pub fn validate_and_discover<T: GitHubTransport>(
             "repository has no default branch".into(),
         ));
     }
+    // The base may come from the server-returned default branch; never
+    // interpolate an unvalidated name into ref/compare URLs.
+    super::config::validate_branch_name(&base_branch)?;
     let base_head = transport
         .get_ref_sha(&config.owner, &config.repo, &base_branch)?
         .ok_or_else(|| branch_not_found(&config.owner, &config.repo, &base_branch))?;
@@ -318,6 +382,9 @@ pub fn import_catalogs<T: GitHubTransport>(
             "repository has no default branch".into(),
         ));
     }
+    // The base may come from the server-returned default branch; never
+    // interpolate an unvalidated name into ref/compare URLs.
+    super::config::validate_branch_name(&base_branch)?;
     let base_head = transport
         .get_ref_sha(&config.owner, &config.repo, &base_branch)?
         .ok_or_else(|| branch_not_found(&config.owner, &config.repo, &base_branch))?;
@@ -343,6 +410,15 @@ pub fn import_catalogs<T: GitHubTransport>(
         single_locale: discovered.single_locale,
     };
     let (manifest, _warnings) = manifest::build_manifest(&entries, &layout, policy.shared_metadata);
+
+    // Preflight the total transfer size from manifest sizes before
+    // staging everything in memory.
+    let total_bytes: u64 = manifest.values().map(|e| e.size).sum();
+    if total_bytes > MAX_TRANSFER_BYTES {
+        return Err(invalid(format!(
+            "import would download {total_bytes} bytes, exceeding the {MAX_TRANSFER_BYTES}-byte limit"
+        )));
+    }
 
     let mut files = Vec::new();
     let mut blob_shas = BTreeMap::new();
@@ -427,7 +503,18 @@ fn detect_policy<T: GitHubTransport>(
     for candidate in policy::policy_candidates(directory) {
         if let Some(entry) = policy::find_entry(entries, &candidate) {
             let text = fetch_text(transport, owner, repo, entry)?;
-            explicit = policy::parse_policy(&text);
+            // A present-but-unparseable policy file fails closed: it
+            // must not silently fall through to the tracked-files
+            // heuristic (which a stray approvals file could flip).
+            match policy::parse_policy(&text) {
+                Some(flag) => explicit = Some(flag),
+                None => {
+                    return Err(invalid(format!(
+                        "malformed shared-metadata policy at {candidate}: \
+                         expected a JSON object with a boolean \"shared_metadata\" field"
+                    )));
+                }
+            }
             break;
         }
     }
@@ -483,6 +570,9 @@ fn compute_plan<T: GitHubTransport>(
             "repository has no default branch".into(),
         ));
     }
+    // The base may come from the server-returned default branch; never
+    // interpolate an unvalidated name into ref/compare URLs.
+    super::config::validate_branch_name(&base_branch)?;
     let base_head = transport
         .get_ref_sha(&config_in.owner, &config_in.repo, &base_branch)?
         .ok_or_else(|| branch_not_found(&config_in.owner, &config_in.repo, &base_branch))?;
@@ -499,6 +589,13 @@ fn compute_plan<T: GitHubTransport>(
         BranchMode::Shared { .. } => None,
     };
     let branch = config_in.branch_for(sync_locale.as_deref())?;
+    // Covers the base-branch-from-repository-default case the config
+    // validator cannot see: never push straight to the base branch.
+    if branch == base_branch {
+        return Err(invalid(format!(
+            "sync branch “{branch}” is the base branch; choose a different sync branch"
+        )));
+    }
     let target_head = transport.get_ref_sha(&target_owner, &target_repo, &branch)?;
     if let Some(head) = &target_head {
         sha256_check(head, "repository")?;
@@ -574,6 +671,10 @@ fn compute_plan<T: GitHubTransport>(
 
     // Per-language: source files come from the base branch, the
     // synced locale from its branch; everything else is excluded.
+    let is_source_path = |path: &str| -> bool {
+        locale_of(&layout, path).as_deref() == Some(source_locale.as_str())
+            || approvals_locale_of(&layout, path).as_deref() == Some(source_locale.as_str())
+    };
     let in_filter = |path: &str| -> bool {
         match &sync_locale {
             None => true,
@@ -688,13 +789,17 @@ fn compute_plan<T: GitHubTransport>(
                 let local_text = local_texts.get(&plan.repo_path).cloned();
                 let remote_text = match remote_manifest.get(&plan.repo_path) {
                     Some(entry) => {
-                        // Source files in per-language mode live on base.
-                        let (owner, repo) = match kind {
-                            TargetKind::Direct => (target_owner.clone(), target_repo.clone()),
-                            TargetKind::Fork => (target_owner.clone(), target_repo.clone()),
-                        };
-                        let _ = (owner.as_str(), repo.as_str());
-                        match fetch_text(transport, &target_owner, &target_repo, entry) {
+                        // Source files in per-language mode live on the
+                        // base branch: their manifest entries come from
+                        // upstream, so fetch them there — a fork may not
+                        // even have the blob yet.
+                        let (owner, repo) =
+                            if sync_locale.is_some() && is_source_path(&plan.repo_path) {
+                                (config_in.owner.clone(), config_in.repo.clone())
+                            } else {
+                                (target_owner.clone(), target_repo.clone())
+                            };
+                        match fetch_text(transport, &owner, &repo, entry) {
                             Ok(t) => Some(t),
                             Err(e) => {
                                 conflicts.push(merge::MergeConflict {
@@ -777,7 +882,30 @@ fn compute_plan<T: GitHubTransport>(
     let mut merge_list: Vec<String> = merged_texts.keys().cloned().collect();
     merge_list.extend(merged_deletions.iter().cloned());
     merge_list.sort();
-    let fingerprint = fingerprint(&plans, &local_shas, &remote_manifest, &base_manifest);
+    // The fingerprint binds the preview to the exact execution context:
+    // repository/target identity, branch, heads, policy, and source
+    // locale — not just the scoped blob contents.
+    let identity = format!(
+        "{}/{}|{}/{}|{:?}|{}|{}|{}|{}|shared={}|source={}",
+        config_in.owner,
+        config_in.repo,
+        target.target_owner,
+        target.target_repo,
+        target.kind,
+        branch,
+        base_branch,
+        base_head,
+        target_head.as_deref().unwrap_or(""),
+        policy.shared_metadata,
+        source_locale,
+    );
+    let fingerprint = fingerprint(
+        &plans,
+        &local_shas,
+        &remote_manifest,
+        &base_manifest,
+        &identity,
+    );
 
     let changed_locales: BTreeSet<String> = plans
         .iter()
@@ -807,7 +935,13 @@ fn compute_plan<T: GitHubTransport>(
         target: target.clone(),
         branch: branch.clone(),
         branch_existed,
-        uploads: uploads.keys().cloned().collect(),
+        // Per-language previews must not list source files as uploads
+        // (they are pulled from base, never pushed — see execute).
+        uploads: uploads
+            .keys()
+            .filter(|p| !(sync_locale.is_some() && is_source_path(p)))
+            .cloned()
+            .collect(),
         downloads: list(&|k| matches!(k, PlanKind::Download)),
         merges: merge_list,
         deletions: deletions.clone(),
@@ -890,23 +1024,27 @@ fn fingerprint(
     local: &BTreeMap<String, String>,
     remote: &Manifest,
     base: &Manifest,
+    identity: &str,
 ) -> String {
-    let mut parts: Vec<String> = plans
-        .iter()
-        .map(|p| {
-            format!(
-                "{}|{:?}|{}|{}|{}",
-                p.repo_path,
-                p.kind,
-                local.get(&p.repo_path).map(String::as_str).unwrap_or(""),
-                remote
-                    .get(&p.repo_path)
-                    .map(|e| e.sha.as_str())
-                    .unwrap_or(""),
-                base.get(&p.repo_path).map(|e| e.sha.as_str()).unwrap_or("")
-            )
-        })
-        .collect();
+    let mut parts: Vec<String> = vec![format!("identity|{identity}")];
+    parts.extend(
+        plans
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}|{:?}|{}|{}|{}",
+                    p.repo_path,
+                    p.kind,
+                    local.get(&p.repo_path).map(String::as_str).unwrap_or(""),
+                    remote
+                        .get(&p.repo_path)
+                        .map(|e| e.sha.as_str())
+                        .unwrap_or(""),
+                    base.get(&p.repo_path).map(|e| e.sha.as_str()).unwrap_or("")
+                )
+            })
+            .collect::<Vec<String>>(),
+    );
     parts.sort();
     crate::metadata::stable_hash(&parts.join("\n")).to_string()
 }
@@ -946,6 +1084,32 @@ pub fn execute_sync<T: GitHubTransport>(
     let target_owner = plan.target.target_owner.clone();
     let target_repo = plan.target.target_repo.clone();
 
+    // Per-language source files are pulled from upstream, never pushed.
+    let is_source_exec = |p: &str| -> bool {
+        locale_of(&plan.layout, p).as_deref() == Some(plan.preview.source_locale.as_str())
+            || approvals_locale_of(&plan.layout, p).as_deref()
+                == Some(plan.preview.source_locale.as_str())
+    };
+    let per_language_source = |p: &str| request.locale.is_some() && is_source_exec(p);
+
+    // Preflight the staged transfer size before fetching anything.
+    let mut transfer_bytes: u64 = 0;
+    for repo_path in &plan.preview.downloads {
+        if let Some(entry) = plan.remote_manifest.get(repo_path) {
+            transfer_bytes += entry.size;
+        }
+    }
+    for repo_path in &plan.preview.merges {
+        if let Some(text) = plan.uploads.get(repo_path) {
+            transfer_bytes += text.len() as u64;
+        }
+    }
+    if transfer_bytes > MAX_TRANSFER_BYTES {
+        return Err(invalid(format!(
+            "sync would transfer {transfer_bytes} bytes, exceeding the {MAX_TRANSFER_BYTES}-byte limit"
+        )));
+    }
+
     // Downloads (remote-only changes), staged and verified here;
     // the caller writes them to disk after we return.
     let mut downloads: Vec<DownloadedFile> = Vec::new();
@@ -953,7 +1117,12 @@ pub fn execute_sync<T: GitHubTransport>(
         let Some(entry) = plan.remote_manifest.get(repo_path) else {
             continue;
         };
-        let text = fetch_text(transport, &target_owner, &target_repo, entry)?;
+        let (fetch_owner, fetch_repo) = if per_language_source(repo_path) {
+            (cfg.owner.clone(), cfg.repo.clone())
+        } else {
+            (target_owner.clone(), target_repo.clone())
+        };
+        let text = fetch_text(transport, &fetch_owner, &fetch_repo, entry)?;
         let local_rel = to_local_rel(&plan.layout, request, repo_path)
             .ok_or_else(|| invalid(format!("cannot map {repo_path} to a local path")))?;
         downloads.push(DownloadedFile {
@@ -984,7 +1153,11 @@ pub fn execute_sync<T: GitHubTransport>(
         .target_head
         .clone()
         .unwrap_or_else(|| plan.base_head.clone());
-    let has_changes = !plan.uploads.is_empty() || !plan.deletions.is_empty();
+    // Source files in per-language mode are download-only: excluding
+    // them here (while keeping them in the internal upload map for
+    // merge downloads above) honors the documented scope.
+    let has_changes = plan.uploads.keys().any(|p| !per_language_source(p))
+        || plan.deletions.iter().any(|p| !per_language_source(p));
     if has_changes {
         if plan.target_head.is_none() {
             transport.create_ref(&target_owner, &target_repo, &plan.branch, &plan.base_head)?;
@@ -1000,6 +1173,9 @@ pub fn execute_sync<T: GitHubTransport>(
 
         let mut entries: Vec<TreeEntryInput> = Vec::new();
         for (repo_path, text) in &plan.uploads {
+            if per_language_source(repo_path) {
+                continue;
+            }
             let sha = transport.create_blob(&target_owner, &target_repo, text.as_bytes())?;
             let expected = blob_sha1(text.as_bytes());
             if sha != expected {
@@ -1013,6 +1189,9 @@ pub fn execute_sync<T: GitHubTransport>(
             });
         }
         for repo_path in &plan.deletions {
+            if per_language_source(repo_path) {
+                continue;
+            }
             entries.push(TreeEntryInput {
                 path: repo_path.clone(),
                 sha: None,
@@ -1103,7 +1282,12 @@ pub fn execute_sync<T: GitHubTransport>(
     Ok(SyncOutcome {
         preview: plan.preview.clone(),
         downloads,
-        uploaded: plan.uploads.keys().cloned().collect(),
+        uploaded: plan
+            .uploads
+            .keys()
+            .filter(|p| !per_language_source(p))
+            .cloned()
+            .collect(),
         commit_sha,
         pr,
         new_head,

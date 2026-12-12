@@ -149,7 +149,18 @@ impl RemoteConfig {
             validate_branch_name(base)?;
         }
         match &self.branch_mode {
-            BranchMode::Shared { branch } => validate_branch_name(branch)?,
+            BranchMode::Shared { branch } => {
+                validate_branch_name(branch)?;
+                // A sync branch equal to the base branch would push
+                // directly to base with no PR — refuse it at the config
+                // boundary (and again at plan time for the case where
+                // the base comes from the repository default).
+                if self.base_branch.as_deref() == Some(branch.as_str()) {
+                    return Err(invalid(format!(
+                        "sync branch “{branch}” is also the base branch; sync would push directly to base"
+                    )));
+                }
+            }
             BranchMode::PerLocale { prefix } => {
                 // Validate by appending a probe locale code.
                 validate_branch_name(&format!("{prefix}fr"))?;
@@ -184,6 +195,11 @@ impl RemoteConfig {
                 let locale = crate::project::validate_locale_code(locale).map_err(invalid)?;
                 let branch = format!("{prefix}{locale}");
                 validate_branch_name(&branch)?;
+                if self.base_branch.as_deref() == Some(branch.as_str()) {
+                    return Err(invalid(format!(
+                        "sync branch “{branch}” is also the base branch; sync would push directly to base"
+                    )));
+                }
                 Ok(branch)
             }
         }
@@ -239,6 +255,14 @@ impl ResolvedLayout {
     pub fn catalog_location(&self, repo_path: &str) -> Option<(String, String)> {
         let rel = self.strip_directory(repo_path)?;
         let rest = self.strip_locales_root(rel)?;
+        // Every segment must be a plain name: no dot segments, and no
+        // backslashes/colons/control chars that become separators or
+        // drive-relative paths when the path is materialized on disk
+        // (notably Windows, where `\` and `C:` in a remote tree entry
+        // would escape the project root on join).
+        if rest.split('/').any(|c| !valid_path_segment(c)) {
+            return None;
+        }
         if self.single_locale {
             if rest.is_empty() || !rest.ends_with(".ftl") {
                 return None;
@@ -324,13 +348,25 @@ impl ResolvedLayout {
     /// Project-relative path for a repo path inside the layout.
     pub fn local_rel_for_repo_path(&self, repo_path: &str) -> Option<PathBuf> {
         let rel = self.strip_directory(repo_path)?;
-        if rel.is_empty() || rel.split('/').any(|c| c == ".." || c.is_empty()) {
+        if rel.is_empty() || rel.split('/').any(|c| !valid_path_segment(c)) {
             return None;
         }
         Some(PathBuf::from(
             rel.replace('/', std::path::MAIN_SEPARATOR_STR),
         ))
     }
+}
+
+/// A single remote path segment that is safe to materialize on any
+/// platform: non-empty, not `.`/`..`, and free of backslashes, colons,
+/// and control characters (Windows drive/ADS/UNC tricks).
+pub(crate) fn valid_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains('\\')
+        && !segment.contains(':')
+        && !segment.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
 }
 
 pub fn join_slash(prefix: &str, rest: &str) -> String {
@@ -439,13 +475,22 @@ pub fn render_config(config: &RemoteConfig) -> String {
 
 pub fn save_config(root: &Path, config: &RemoteConfig) -> GithubResult<()> {
     config.validate()?;
+    if crate::metadata::metadata_dir_is_symlink(root) {
+        return Err(GithubError::Io(
+            "metadata directory is a symlink; refusing to write through it".to_string(),
+        ));
+    }
     atomic_write(&config_path(root), &render_config(config)).map_err(GithubError::from)
 }
 
 /// Load the local config; `None` covers missing/malformed/invalid —
 /// a broken config must never make a project unopenable.
 pub fn load_config(root: &Path) -> Option<RemoteConfig> {
-    let text = std::fs::read_to_string(config_path(root)).ok()?;
+    if crate::metadata::metadata_dir_is_symlink(root) {
+        return None;
+    }
+    let text =
+        crate::metadata::read_capped_text(&config_path(root), crate::metadata::MAX_METADATA_BYTES)?;
     let config: RemoteConfig = serde_json::from_str(&text).ok()?;
     config.validate().ok()?;
     Some(config)
@@ -531,6 +576,45 @@ mod tests {
             layout.local_rel_for_repo_path(ftl).unwrap(),
             Path::new("locales/fr/app.ftl")
         );
+    }
+
+    #[test]
+    fn remote_paths_with_traversal_segments_are_rejected() {
+        let layout = ResolvedLayout {
+            directory: String::new(),
+            locales_root_rel: String::new(),
+            single_locale: false,
+        };
+        // Backslash traversal (Windows separator) must not slip through.
+        assert_eq!(
+            layout.local_rel_for_repo_path("locales/fr\\..\\..\\evil.ftl"),
+            None
+        );
+        // Drive-letter form.
+        assert_eq!(layout.local_rel_for_repo_path("C:/evil.ftl"), None);
+        // Dot segments and parent traversal.
+        assert_eq!(layout.local_rel_for_repo_path("locales/./fr/app.ftl"), None);
+        assert_eq!(
+            layout.local_rel_for_repo_path("locales/../fr/app.ftl"),
+            None
+        );
+        assert!(!layout.is_catalog_path("C:/evil.ftl"));
+        // Ordinary paths still work.
+        assert!(layout.local_rel_for_repo_path("fr/app.ftl").is_some());
+    }
+
+    #[test]
+    fn sync_branch_equal_to_base_branch_is_rejected() {
+        let mut config = RemoteConfig::new("acme", "app");
+        config.base_branch = Some("main".into());
+        config.branch_mode = BranchMode::Shared {
+            branch: "main".into(),
+        };
+        assert!(config.validate().is_err());
+        config.branch_mode = BranchMode::Shared {
+            branch: "fluent-editor/translations".into(),
+        };
+        assert!(config.validate().is_ok());
     }
 
     #[test]

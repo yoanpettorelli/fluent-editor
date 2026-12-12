@@ -1,6 +1,6 @@
 //! Remote tree entries, sync-scope filtering, and git blob SHA-1.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sha1::{Digest, Sha1};
 
@@ -34,6 +34,7 @@ pub fn build_manifest(
 ) -> (Manifest, Vec<String>) {
     let mut manifest = Manifest::new();
     let mut warnings = Vec::new();
+    let mut candidates: Vec<&RemoteEntry> = Vec::new();
     for entry in entries {
         let relevant =
             entry.path.ends_with(".ftl") || entry.path.ends_with(crate::metadata::APPROVALS_SUFFIX);
@@ -51,6 +52,32 @@ pub fn build_manifest(
             warnings.push(format!(
                 "{}: skipped ({} bytes exceeds the sync size limit)",
                 entry.path, entry.size
+            ));
+            continue;
+        }
+        candidates.push(entry);
+    }
+    // Case-insensitive filesystems (default APFS/NTFS) would map two
+    // distinct git paths onto one file, silently overwriting one
+    // download with another. Refuse every path in a collision group.
+    let mut folded: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for entry in &candidates {
+        folded
+            .entry(entry.path.to_ascii_lowercase())
+            .or_default()
+            .insert(entry.path.as_str());
+    }
+    for entry in candidates {
+        let group = &folded[&entry.path.to_ascii_lowercase()];
+        if group.len() > 1 {
+            let other = group
+                .iter()
+                .find(|p| **p != entry.path)
+                .copied()
+                .unwrap_or("");
+            warnings.push(format!(
+                "{}: skipped (case-insensitive collision with {other})",
+                entry.path
             ));
             continue;
         }
@@ -120,5 +147,31 @@ mod tests {
         assert_eq!(warnings.len(), 2);
         let (shared, _) = build_manifest(&entries, &layout, true);
         assert_eq!(shared.len(), 2, "approvals join only when shared");
+    }
+
+    #[test]
+    fn case_insensitive_collisions_are_skipped() {
+        let layout = ResolvedLayout {
+            directory: String::new(),
+            locales_root_rel: "locales".into(),
+            single_locale: false,
+        };
+        let entry = |path: &str| RemoteEntry {
+            path: path.into(),
+            sha: "s".into(),
+            size: 10,
+            mode: "100644".into(),
+            kind: "blob".into(),
+        };
+        let entries = vec![
+            entry("locales/fr/app.ftl"),
+            entry("locales/fr/App.ftl"),
+            entry("locales/fr/menu.ftl"),
+        ];
+        let (manifest, warnings) = build_manifest(&entries, &layout, false);
+        assert!(manifest.contains_key("locales/fr/menu.ftl"), "{manifest:?}");
+        assert!(!manifest.contains_key("locales/fr/app.ftl"));
+        assert!(!manifest.contains_key("locales/fr/App.ftl"));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
     }
 }

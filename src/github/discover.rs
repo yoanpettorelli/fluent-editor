@@ -157,19 +157,31 @@ pub fn discover(
     // Auto: generate candidates (containers at any depth, locale
     // directories at any depth, and single-locale folders), score
     // by catalog count, then locale count, then shallowness.
+    // Each candidate evaluation rescans the entry list, so budgets
+    // bound the work on crafted mega-trees: oversized trees must set
+    // the directory manually, and only the first 256 distinct
+    // candidates (tree order) are scored.
+    if entries.len() > 200_000 {
+        return Err(invalid(
+            "repository tree is too large for auto-discovery; set the directory manually in Connect",
+        ));
+    }
     let mut candidates: BTreeMap<(String, String, bool), DiscoveredLayout> = BTreeMap::new();
+    let mut evaluations = 0usize;
     let add = |directory: &str,
                root: Option<&str>,
                single: bool,
-               map: &mut BTreeMap<(String, String, bool), DiscoveredLayout>| {
+               map: &mut BTreeMap<(String, String, bool), DiscoveredLayout>,
+               evaluations: &mut usize| {
         let key = (
             directory.to_string(),
             root.unwrap_or("\u{1}single").to_string(),
             single,
         );
-        if map.contains_key(&key) {
+        if map.contains_key(&key) || *evaluations >= 256 {
             return;
         }
+        *evaluations += 1;
         let forced = if single { Some("\u{1}single") } else { root };
         if let Some(layout) = layout_in_dir(entries, directory, forced) {
             map.insert(key, layout);
@@ -186,19 +198,31 @@ pub fn discover(
                 && comps.len() > idx + 2
             {
                 let directory = comps[..idx].join("/");
-                add(&directory, Some(comp), false, &mut candidates);
+                add(
+                    &directory,
+                    Some(comp),
+                    false,
+                    &mut candidates,
+                    &mut evaluations,
+                );
             }
             // Locale directories: every ancestor as project root.
             if idx + 1 < comps.len() {
                 let directory = comps[..idx].join("/");
-                add(&directory, Some(""), false, &mut candidates);
+                add(
+                    &directory,
+                    Some(""),
+                    false,
+                    &mut candidates,
+                    &mut evaluations,
+                );
             }
         }
         if comps.len() >= 2 {
             let directory = comps[..comps.len() - 1].join("/");
-            add(&directory, None, true, &mut candidates);
+            add(&directory, None, true, &mut candidates, &mut evaluations);
         } else {
-            add("", None, true, &mut candidates);
+            add("", None, true, &mut candidates, &mut evaluations);
         }
     }
     candidates

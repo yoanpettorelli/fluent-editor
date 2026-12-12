@@ -1,8 +1,8 @@
 //! Credential storage for GitHub tokens.
 //!
 //! Precedence: `FLUENT_EDITOR_GITHUB_TOKEN` environment variable
-//! (process lifetime only) → OS keychain → session-only paste
-//! held by the UI. Tokens are never written to project files.
+//! (process lifetime only) → session-only paste held by the UI →
+//! OS keychain. Tokens are never written to project files.
 
 use std::sync::Mutex;
 
@@ -36,10 +36,15 @@ impl CredentialStore for MemoryStore {
         self.value.lock().ok().and_then(|v| v.clone())
     }
     fn set(&self, token: &str) -> GithubResult<()> {
-        if let Ok(mut v) = self.value.lock() {
-            *v = Some(token.to_string());
+        match self.value.lock() {
+            Ok(mut v) => {
+                *v = Some(token.to_string());
+                Ok(())
+            }
+            Err(_) => Err(GithubError::Io(
+                "credential store lock poisoned; token was not stored".to_string(),
+            )),
         }
-        Ok(())
     }
     fn delete(&self) -> GithubResult<()> {
         if let Ok(mut v) = self.value.lock() {
@@ -114,7 +119,11 @@ pub fn env_token() -> Option<String> {
     })
 }
 
-/// Resolve the effective token and where it came from.
+/// Resolve the effective token and where it came from. Precedence:
+/// environment (operator-controlled, wins for automation) → the
+/// session/explicitly-entered token (what the user just pasted must be
+/// the token actually used, even when an older keychain token exists)
+/// → the OS keychain.
 pub fn resolve_token(
     store: &dyn CredentialStore,
     session: Option<&str>,
@@ -122,15 +131,13 @@ pub fn resolve_token(
     if let Some(token) = env_token() {
         return (Some(token), CredentialSource::Environment);
     }
-    if let Some(token) = store.get()
+    if let Some(token) = session
         && !token.trim().is_empty()
     {
-        return (Some(token), CredentialSource::Keyring);
+        return (Some(token.to_string()), CredentialSource::Session);
     }
-    match session {
-        Some(token) if !token.trim().is_empty() => {
-            (Some(token.to_string()), CredentialSource::Session)
-        }
+    match store.get() {
+        Some(token) if !token.trim().is_empty() => (Some(token), CredentialSource::Keyring),
         _ => (None, CredentialSource::None),
     }
 }
@@ -186,6 +193,21 @@ mod tests {
             let (token, source) = resolve_token(&store, None);
             assert_eq!(token, None);
             assert_eq!(source, CredentialSource::None);
+        }
+    }
+
+    #[test]
+    fn session_token_beats_stored_token() {
+        if std::env::var_os(TOKEN_ENV_VAR).is_none() {
+            let store = MemoryStore::new();
+            store.set("stored-tok").unwrap();
+            let (token, source) = resolve_token(&store, Some(" pasted-tok "));
+            assert_eq!(source, CredentialSource::Session);
+            assert_eq!(token.as_deref(), Some(" pasted-tok "));
+            // No session token: the stored one is used.
+            let (token, source) = resolve_token(&store, None);
+            assert_eq!(source, CredentialSource::Keyring);
+            assert_eq!(token.as_deref(), Some("stored-tok"));
         }
     }
 

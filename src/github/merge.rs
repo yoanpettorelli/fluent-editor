@@ -101,6 +101,21 @@ pub fn merge_ftl(
             &remote_raw.join("\n"),
             "formatting or comments outside entries changed on both sides",
         ));
+    } else if local_raw != base_raw && remote_raw == base_raw && local_raw != remote_raw {
+        // The merged text is rendered onto the *remote* substrate, so a
+        // local-only change to standalone comments/Junk/formatting
+        // outside entries would silently vanish. Conflict instead of
+        // losing it (entry-attached comments are merged per-entry below
+        // and excluded from this comparison).
+        conflicts.push(conflict(
+            repo_path,
+            None,
+            None,
+            &base_raw.join("\n"),
+            &local_raw.join("\n"),
+            &remote_raw.join("\n"),
+            "formatting or comments outside entries changed locally and would be lost in the merge",
+        ));
     }
 
     let mut keys: BTreeSet<EntryKey> = BTreeSet::new();
@@ -277,16 +292,30 @@ pub fn merge_ftl(
 fn set_entry_comment(file: &mut CatalogFile, key: &EntryKey, comment: Option<String>) {
     use fluent_syntax::ast;
     let lines: Option<Vec<String>> = comment.map(|c| c.lines().map(str::to_string).collect());
+    let mut changed = false;
     for entry in &mut file.resource.body {
         match entry {
             ast::Entry::Message(m) if EntryKey::message(m.id.name.clone()) == *key => {
-                m.comment = lines.clone().map(|content| ast::Comment { content });
+                let new = lines.clone().map(|content| ast::Comment { content });
+                if m.comment != new {
+                    m.comment = new;
+                    changed = true;
+                }
             }
             ast::Entry::Term(t) if EntryKey::term(t.id.name.clone()) == *key => {
-                t.comment = lines.clone().map(|content| ast::Comment { content });
+                let new = lines.clone().map(|content| ast::Comment { content });
+                if t.comment != new {
+                    t.comment = new;
+                    changed = true;
+                }
             }
             _ => {}
         }
+    }
+    if changed {
+        // Without the modified mark the renderer would copy the loaded
+        // raw comment lines verbatim and drop the merged comment.
+        file.note_entry_comment_changed(key);
     }
 }
 
@@ -474,6 +503,33 @@ mod tests {
         .unwrap();
         assert!(merged.contains("a = A2"), "{merged}");
         assert!(merged.contains("b = Bee"), "{merged}");
+    }
+
+    #[test]
+    fn local_only_standalone_comment_change_conflicts_instead_of_vanishing() {
+        // A header (standalone) comment changed only locally would be
+        // lost when rendering onto the remote substrate — conflict.
+        let base = "### Header\n\na = A\n";
+        let local = "### New header\n\na = A\n";
+        let remote = "### Header\n\na = A remote\n";
+        let conflicts = merge_ftl("locales/fr/app.ftl", base, local, remote).unwrap_err();
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.message.contains("would be lost")),
+            "{conflicts:?}"
+        );
+    }
+
+    #[test]
+    fn entry_comment_from_one_side_merges() {
+        let base = "# Old comment\na = A\nb = B\n";
+        let local = "# New comment\na = A\nb = B\n";
+        let remote = "# Old comment\na = A remote\nb = B\n";
+        let merged = merge_ftl("locales/fr/app.ftl", base, local, remote).unwrap();
+        assert!(merged.contains("# New comment"), "{merged}");
+        assert!(merged.contains("a = A remote"), "{merged}");
+        assert!(!merged.contains("# Old"), "{merged}");
     }
 
     #[test]

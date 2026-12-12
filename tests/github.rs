@@ -41,6 +41,7 @@ struct FakeRepo {
     name: String,
     default_branch: String,
     fork: bool,
+    parent_full_name: Option<String>,
     refs: BTreeMap<String, String>,
     commits: BTreeMap<String, Commit>,
     trees: BTreeMap<String, BTreeMap<String, String>>,
@@ -122,6 +123,7 @@ impl FakeRepo {
             name: self.name.clone(),
             default_branch: self.default_branch.clone(),
             fork: self.fork,
+            parent_full_name: self.parent_full_name.clone(),
             admin: false,
             maintain: false,
             push: false,
@@ -150,6 +152,7 @@ impl FakeTransport {
             name: repo.to_string(),
             default_branch: "main".into(),
             fork: false,
+            parent_full_name: None,
             refs: BTreeMap::new(),
             commits: BTreeMap::new(),
             trees: BTreeMap::new(),
@@ -587,6 +590,7 @@ impl GitHubTransport for FakeTransport {
         let mut fork = source;
         fork.owner = username.to_string();
         fork.fork = true;
+        fork.parent_full_name = Some(format!("{upstream_owner}/{upstream_repo}"));
         let info = fork.info();
         repos.insert(key, fork);
         Ok(info)

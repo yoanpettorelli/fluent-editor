@@ -8,8 +8,10 @@
 //! file, then evidence of already-tracked approvals files on the
 //! base branch, then the local-only default.
 
+use std::collections::BTreeSet;
+
 use super::config::join_slash;
-use super::manifest::RemoteEntry;
+use super::manifest::{MAX_FILE_BYTES, RemoteEntry};
 
 pub const POLICY_FILE: &str = "github-policy.json";
 
@@ -61,21 +63,37 @@ pub fn policy_candidates(directory: &str) -> Vec<String> {
 }
 
 pub fn find_entry<'a>(entries: &'a [RemoteEntry], path: &str) -> Option<&'a RemoteEntry> {
-    entries.iter().find(|e| e.path == path && e.kind == "blob")
+    // Same regular-file/size discipline as catalog blobs: the policy
+    // file is fetched and parsed before any sync decision.
+    entries.iter().find(|e| {
+        e.path == path && e.kind == "blob" && e.mode == "100644" && e.size <= MAX_FILE_BYTES
+    })
 }
 
 /// Does the tree already track approvals files under `directory`?
+/// Only regular-file blobs that are siblings of a tracked catalog
+/// count as evidence — a lone stray `*.approvals.json` planted anywhere
+/// under the directory must not flip the shared-metadata policy on.
 pub fn has_tracked_approvals(entries: &[RemoteEntry], directory: &str) -> bool {
     let prefix = if directory.is_empty() {
         String::new()
     } else {
         format!("{directory}/")
     };
+    let regular: BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| e.kind == "blob" && e.mode == "100644")
+        .map(|e| e.path.as_str())
+        .collect();
     entries.iter().any(|e| {
         e.kind == "blob"
+            && e.mode == "100644"
             && e.path.starts_with(&prefix)
             && e.path.ends_with(crate::metadata::APPROVALS_SUFFIX)
             && !e.path.contains("/.fluent-editor/")
+            && e.path
+                .strip_suffix(crate::metadata::APPROVALS_SUFFIX)
+                .is_some_and(|stem| regular.contains(format!("{stem}.ftl").as_str()))
     })
 }
 
@@ -149,12 +167,17 @@ mod tests {
     #[test]
     fn tracked_approvals_detected_under_directory_only() {
         let entries = vec![
+            entry("locales/fr/app.ftl"),
             entry("locales/fr/app.approvals.json"),
+            entry("other/app.ftl"),
             entry("other/app.approvals.json"),
         ];
         assert!(has_tracked_approvals(&entries, ""));
         assert!(has_tracked_approvals(&entries, "locales/fr"));
         assert!(!has_tracked_approvals(&entries, "docs"));
+        // A lone approvals file with no sibling catalog is no evidence.
+        let stray = vec![entry("locales/fr/app.approvals.json")];
+        assert!(!has_tracked_approvals(&stray, ""));
         assert_eq!(parse_policy("{\"shared_metadata\": true}"), Some(true));
         assert_eq!(parse_policy("not json"), None);
         assert_eq!(parse_policy("{}"), None);
