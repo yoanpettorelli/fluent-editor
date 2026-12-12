@@ -1283,6 +1283,81 @@ fn keep_source_and_approve_rejections() {
 }
 
 #[test]
+fn bom_catalog_can_be_edited_and_saved() {
+    let tmp = TempDir::new("bom-save");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/app.ftl", "\u{feff}hello = Bonjour\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = PathBuf::from("app.ftl");
+    project
+        .apply_edit(
+            "fr",
+            &rel,
+            &EntryKey::message("hello"),
+            &value_part("Salut"),
+        )
+        .unwrap();
+    // Used to always fail here with a false external-change conflict.
+    project.save_file("fr", &rel).unwrap();
+    let written = tmp.read("locales/fr/app.ftl");
+    assert!(written.starts_with('\u{feff}'), "{written:?}");
+    assert!(written.contains("hello = Salut"), "{written:?}");
+}
+
+#[test]
+fn save_refuses_to_clobber_externally_created_target_file() {
+    let tmp = TempDir::new("external-create");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/browser/menu.ftl", "file = Fichier\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    let rel = PathBuf::from("app.ftl");
+    // Scaffold the fr target in memory, then someone else creates it.
+    project
+        .apply_edit(
+            "fr",
+            &rel,
+            &EntryKey::message("hello"),
+            &value_part("Salut"),
+        )
+        .unwrap();
+    tmp.write("locales/fr/app.ftl", "hello = External\n");
+    let err = project.save_file("fr", &rel).unwrap_err();
+    assert!(err.to_string().contains("changed on disk"), "{err}");
+    assert!(tmp.read("locales/fr/app.ftl").contains("External"));
+}
+
+#[test]
+fn seed_stays_missing_after_source_text_moves() {
+    let tmp = TempDir::new("seed-source-move");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    let mut project = Project::open(&tmp.0).unwrap();
+    project.create_language("fr").unwrap();
+    drop(project);
+    // The source text changes after the seed was recorded; the seeded
+    // copy is still an untranslated copy, not a translation.
+    tmp.write("locales/en-US/app.ftl", "hello = Hello there\n");
+    let project = Project::open(&tmp.0).unwrap();
+    let progress = project.progress("fr", None);
+    assert_eq!(progress.missing, 1, "{progress:?}");
+    assert_eq!(progress.translated, 0, "{progress:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_locale_directory_is_not_followed() {
+    let tmp = TempDir::new("symlink-locale");
+    tmp.write("locales/en-US/app.ftl", "hello = Hello\n");
+    tmp.write("locales/fr/app.ftl", "hello = Bonjour\n");
+    let outside = TempDir::new("symlink-outside");
+    outside.write("app.ftl", "hello = Outside\n");
+    std::os::unix::fs::symlink(outside.0.join("app.ftl"), tmp.0.join("locales/de-link.ftl"))
+        .unwrap();
+    std::os::unix::fs::symlink(outside.0.clone(), tmp.0.join("locales/de")).unwrap();
+    let project = Project::open(&tmp.0).unwrap();
+    assert_eq!(project.locale_codes(), vec!["en-US", "fr"]);
+}
+
+#[test]
 fn switching_source_locale_reworks_progress() {
     let tmp = TempDir::new("source-switch");
     tmp.write("locales/en-US/app.ftl", "hello = Hello\n");

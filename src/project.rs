@@ -114,6 +114,38 @@ fn io_err(path: &Path, err: &std::io::Error) -> ProjectError {
     }
 }
 
+/// Read a catalog file with the intake caps: must be a regular file of
+/// at most [`MAX_CATALOG_BYTES`], valid UTF-8. Stat before open so
+/// FIFOs/devices are refused without blocking.
+fn read_catalog_text(path: &Path) -> Result<String, ProjectError> {
+    let meta = fs::metadata(path).map_err(|e| io_err(path, &e))?;
+    if !meta.is_file() {
+        return Err(ProjectError::Io {
+            path: path.to_path_buf(),
+            message: "not a regular file".to_string(),
+        });
+    }
+    if meta.len() > MAX_CATALOG_BYTES {
+        return Err(ProjectError::Io {
+            path: path.to_path_buf(),
+            message: format!(
+                "file is {} bytes, exceeding the {MAX_CATALOG_BYTES}-byte catalog limit",
+                meta.len()
+            ),
+        });
+    }
+    fs::read_to_string(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            ProjectError::Io {
+                path: path.to_path_buf(),
+                message: format!("file is not valid UTF-8 ({e})"),
+            }
+        } else {
+            io_err(path, &e)
+        }
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct LocaleCatalog {
     pub code: String,
@@ -384,6 +416,20 @@ pub struct Project {
     /// (changes from approve/revoke, legacy migration, …).
     approvals_dirty: BTreeSet<(String, PathBuf)>,
     locales: BTreeMap<String, LocaleCatalog>,
+    /// Non-fatal problems found while opening (skipped unreadable or
+    /// outside-root catalogs, …), for the UI to surface.
+    warnings: Vec<String>,
+    /// Bumped on every content/status mutation; lets caches (duplicate
+    /// keys here, row/stats caches in the UI) invalidate cheaply.
+    generation: u64,
+    /// Per-catalog approvals-file hash as loaded/last written
+    /// (`None` = absent then). Saves refuse when it changed underneath.
+    approval_hashes: BTreeMap<(String, PathBuf), Option<u64>>,
+    /// Hash of `.fluent-editor/project.meta` as loaded/last written.
+    source_meta_hash: Option<u64>,
+    /// Duplicate-key lists per (locale, catalog), valid for the current
+    /// generation only (cleared on every bump).
+    duplicate_cache: std::cell::RefCell<BTreeMap<(String, PathBuf), Vec<EntryKey>>>,
 }
 
 fn is_skipped_dir(name: &str) -> bool {
@@ -396,17 +442,31 @@ fn is_ftl(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("ftl"))
 }
 
+/// Per-catalog size cap (mirrors the GitHub sync limit): a larger file
+/// is almost certainly not a translation catalog, and reading it whole
+/// is an easy memory exhaustion vector from a crafted project folder.
+const MAX_CATALOG_BYTES: u64 = 25 * 1024 * 1024;
+/// Bounds on whole-project intake at open.
+const MAX_CATALOG_FILES: usize = 10_000;
+const MAX_PROJECT_CATALOG_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Does `dir` contain any `.ftl` file within `depth` levels below it?
+/// Symlinks are never followed (`DirEntry::file_type` does not follow):
+/// a symlinked directory could point outside the project — or, repeated
+/// at every level, make traversal exponential.
 fn contains_ftl(dir: &Path, depth: usize) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_file() && is_ftl(&path) {
+        if file_type.is_file() && is_ftl(&path) {
             return true;
         }
-        if depth > 0 && path.is_dir() {
+        if depth > 0 && file_type.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !is_skipped_dir(name) && contains_ftl(&path, depth - 1) {
                 return true;
@@ -421,8 +481,11 @@ fn has_locale_children(dir: &Path) -> bool {
         return false;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            let path = entry.path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !is_skipped_dir(name) && contains_ftl(&path, 6) {
                 return true;
@@ -432,23 +495,45 @@ fn has_locale_children(dir: &Path) -> bool {
     false
 }
 
-fn collect_ftl_files(dir: &Path, base: &Path, out: &mut Vec<(PathBuf, PathBuf)>, depth: usize) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+fn collect_ftl_files(
+    dir: &Path,
+    base: &Path,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+    depth: usize,
+    warnings: &mut Vec<String>,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warnings.push(format!("could not read directory {}: {e}", dir.display()));
+            return;
+        }
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_file() && is_ftl(&path) {
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        // `file_type` does not follow symlinks: symlinked files and
+        // directories are skipped entirely (see contains_ftl).
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_file() && is_ftl(&path) {
             if let Ok(rel) = path.strip_prefix(base) {
-                out.push((rel.to_path_buf(), path));
+                files.push((rel.to_path_buf(), path));
             }
-        } else if depth > 0 && path.is_dir() {
+        } else if depth > 0 && file_type.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !is_skipped_dir(name) {
-                collect_ftl_files(&path, base, out, depth - 1);
+                dirs.push(path);
             }
         }
+    }
+    files.sort();
+    dirs.sort();
+    out.extend(files);
+    for d in dirs {
+        collect_ftl_files(&d, base, out, depth - 1, warnings);
     }
 }
 
@@ -486,39 +571,197 @@ pub fn validate_locale_code(code: &str) -> Result<String, String> {
     Ok(code.replace('_', "-"))
 }
 
+/// Verify `path` stays inside `base`: lexically (no `..`/root/prefix
+/// components in the relative part) and canonically (the deepest
+/// existing ancestor, symlinks resolved, must remain under the
+/// canonical base). This is the write-side containment check that
+/// stops symlinked directories — in the project or in a remote tree
+/// mapping — from redirecting writes outside the chosen root.
+pub fn ensure_contained(base: &Path, path: &Path) -> Result<(), ProjectError> {
+    let outside = |p: &Path| ProjectError::Io {
+        path: p.to_path_buf(),
+        message: "path resolves outside the project root; refusing to use it".to_string(),
+    };
+    let rel = path.strip_prefix(base).map_err(|_| outside(path))?;
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Err(outside(path));
+    }
+    let canon_base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let mut ancestor = Some(path);
+    while let Some(p) = ancestor {
+        if p.exists() {
+            let canon = fs::canonicalize(p).map_err(|e| io_err(p, &e))?;
+            if !canon.starts_with(&canon_base) {
+                return Err(outside(path));
+            }
+            break;
+        }
+        ancestor = p.parent();
+    }
+    Ok(())
+}
+
 /// Write `contents` to `path` atomically: temp file in the same directory,
 /// fsync, preserve existing permissions, then rename over the target.
 pub fn atomic_write(path: &Path, contents: &str) -> Result<(), ProjectError> {
+    atomic_write_inner(path, contents, &|_| Ok(()))
+}
+
+/// Like [`atomic_write`], but first verifies `path` is contained under
+/// `base` (see [`ensure_contained`]).
+pub fn atomic_write_under_root(
+    base: &Path,
+    path: &Path,
+    contents: &str,
+) -> Result<(), ProjectError> {
+    ensure_contained(base, path)?;
+    atomic_write(path, contents)
+}
+
+/// Atomic write with a last-moment conflict check: immediately before
+/// the rename, `path` must still match the expected state — an existing
+/// file (`must_exist`) with `expected_hash`, or no file at all. This
+/// narrows the check-then-rename TOCTOU window to the rename itself,
+/// and makes new-file writes refuse to clobber a file that appeared
+/// externally since the project was opened.
+pub fn atomic_write_checked(
+    base: &Path,
+    path: &Path,
+    contents: &str,
+    expected_hash: Option<u64>,
+    must_exist: bool,
+) -> Result<(), ProjectError> {
+    ensure_contained(base, path)?;
+    let expected = (must_exist, expected_hash);
+    atomic_write_inner(path, contents, &|target| {
+        let exists = fs::symlink_metadata(target).is_ok();
+        match expected {
+            (false, _) => {
+                if exists {
+                    Err(ProjectError::Conflict(target.to_path_buf()))
+                } else {
+                    Ok(())
+                }
+            }
+            (true, Some(hash)) => match fs::read_to_string(target) {
+                Ok(cur) if hash_text(&cur) == hash => Ok(()),
+                _ => Err(ProjectError::Conflict(target.to_path_buf())),
+            },
+            (true, None) => {
+                if exists {
+                    Ok(())
+                } else {
+                    Err(ProjectError::Conflict(target.to_path_buf()))
+                }
+            }
+        }
+    })
+}
+
+fn atomic_write_inner(
+    path: &Path,
+    contents: &str,
+    pre_rename: &dyn Fn(&Path) -> Result<(), ProjectError>,
+) -> Result<(), ProjectError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| io_err(parent, &e))?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("catalog.ftl");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.fluent-editor-{}.tmp",
-        std::process::id()
-    ));
-    let write_result = (|| -> std::io::Result<()> {
-        let _ = fs::remove_file(&tmp_path);
-        let mut tmp = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        tmp.write_all(contents.as_bytes())?;
-        tmp.sync_all()?;
-        drop(tmp);
+
+    // Unpredictable temp names (pid + counter + timestamp) with retry:
+    // the old pid-only name let two writers in one process collide on
+    // the same temp path and let a local attacker pre-plant it.
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..8 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            ".{file_name}.fluent-editor-{}-{counter}-{nanos:x}.tmp",
+            std::process::id()
+        ));
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
-        if let Ok(meta) = fs::metadata(path) {
-            let _ = fs::set_permissions(&tmp_path, meta.permissions());
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::PermissionsExt;
+            // Create the temp file with the destination's final mode
+            // (when the destination is a regular, non-symlink file), so
+            // contents are never briefly world-readable under umask.
+            let mode = match fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_file() => m.permissions().mode() & 0o7777,
+                _ => 0o666,
+            };
+            options.mode(mode);
         }
-        fs::rename(&tmp_path, path)
-    })();
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(io_err(path, &err));
+        let mut tmp = match options.open(&tmp_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(io_err(path, &e)),
+        };
+
+        let write_result = (|| -> std::io::Result<()> {
+            tmp.write_all(contents.as_bytes())?;
+            tmp.sync_all()?;
+            drop(tmp);
+            #[cfg(not(unix))]
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && meta.file_type().is_file()
+            {
+                let _ = fs::set_permissions(&tmp_path, meta.permissions());
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(io_err(path, &err));
+        }
+
+        if let Err(err) = pre_rename(path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Ok(dir) = fs::File::open(parent) {
+                    // Durability of the rename itself (file contents were
+                    // already fsynced before it).
+                    let _ = dir.sync_all();
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(io_err(path, &e));
+            }
+        }
     }
-    Ok(())
+    Err(io_err(
+        path,
+        &last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp file collision")
+        }),
+    ))
 }
 
 impl Project {
@@ -531,12 +774,18 @@ impl Project {
             return Err(ProjectError::NotDirectory(root.to_path_buf()));
         }
         let root = root.to_path_buf();
+        let mut warnings: Vec<String> = Vec::new();
+        let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
 
         // 1) A well-known container directory holds the locales.
+        // A symlinked container is not followed (see collect_ftl_files).
         let mut locales_root: Option<PathBuf> = None;
         for candidate in CONTAINER_CANDIDATES {
             let dir = root.join(candidate);
-            if dir.is_dir() && has_locale_children(&dir) {
+            let real_dir = fs::symlink_metadata(&dir)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false);
+            if real_dir && has_locale_children(&dir) {
                 locales_root = Some(dir);
                 break;
             }
@@ -553,7 +802,7 @@ impl Project {
                 // 3) The opened folder itself is a single locale.
                 let mut direct: Vec<PathBuf> = Vec::new();
                 let mut found = Vec::new();
-                collect_ftl_files(&root, &root, &mut found, 0);
+                collect_ftl_files(&root, &root, &mut found, 0, &mut warnings);
                 direct.extend(found.iter().map(|(_, p)| p.clone()));
                 if direct.is_empty() {
                     return Err(ProjectError::NoCatalogs(root));
@@ -573,12 +822,21 @@ impl Project {
         };
 
         if locale_dirs.is_empty() {
-            let mut children: Vec<PathBuf> = fs::read_dir(&locales_root)
-                .map_err(|e| io_err(&locales_root, &e))?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
+            let mut children: Vec<PathBuf> = Vec::new();
+            match fs::read_dir(&locales_root) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        // Real directories only — never symlinked ones.
+                        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                            children.push(entry.path());
+                        }
+                    }
+                }
+                Err(e) => warnings.push(format!(
+                    "could not read locales directory {}: {e}",
+                    locales_root.display()
+                )),
+            }
             children.sort();
             for child in children {
                 let name = child
@@ -596,22 +854,55 @@ impl Project {
         }
 
         let mut locales: BTreeMap<String, LocaleCatalog> = BTreeMap::new();
+        let mut total_files = 0usize;
+        let mut total_bytes = 0u64;
         for (code, dir) in locale_dirs {
             let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
-            collect_ftl_files(&dir, &dir, &mut found, 8);
+            collect_ftl_files(&dir, &dir, &mut found, 8, &mut warnings);
             let mut files: BTreeMap<PathBuf, CatalogFile> = BTreeMap::new();
             for (rel, path) in found {
-                let text = fs::read_to_string(&path).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::InvalidData {
-                        ProjectError::Io {
-                            path: path.clone(),
-                            message: format!("file is not valid UTF-8 ({e})"),
-                        }
-                    } else {
-                        io_err(&path, &e)
+                // Defense in depth on top of no-symlink traversal: the
+                // canonical path must stay inside the canonical root.
+                match fs::canonicalize(&path) {
+                    Ok(canon) if canon.starts_with(&canonical_root) => {}
+                    Ok(_) => {
+                        warnings.push(format!(
+                            "skipped {}: resolves outside the project root",
+                            path.display()
+                        ));
+                        continue;
                     }
-                })?;
-                files.insert(rel.clone(), CatalogFile::parse_text(rel, path, &text));
+                    Err(e) => {
+                        warnings.push(format!("skipped {}: {e}", path.display()));
+                        continue;
+                    }
+                }
+                total_files += 1;
+                if total_files > MAX_CATALOG_FILES {
+                    return Err(ProjectError::Io {
+                        path: root.clone(),
+                        message: format!(
+                            "project has more than {MAX_CATALOG_FILES} catalog files; refusing to open"
+                        ),
+                    });
+                }
+                // One unreadable/oversized/non-UTF-8 catalog must not
+                // brick the whole project: skip it loudly instead.
+                match read_catalog_text(&path) {
+                    Ok(text) => {
+                        total_bytes += text.len() as u64;
+                        if total_bytes > MAX_PROJECT_CATALOG_BYTES {
+                            return Err(ProjectError::Io {
+                                path: root.clone(),
+                                message: format!(
+                                    "catalogs exceed the {MAX_PROJECT_CATALOG_BYTES}-byte intake limit"
+                                ),
+                            });
+                        }
+                        files.insert(rel.clone(), CatalogFile::parse_text(rel, path, &text));
+                    }
+                    Err(e) => warnings.push(e.to_string()),
+                }
             }
             if !files.is_empty() {
                 locales.insert(code.clone(), LocaleCatalog { code, dir, files });
@@ -633,17 +924,28 @@ impl Project {
                     false,
                 ),
             };
+        // Hash of project.meta as loaded, so set_source_locale can
+        // refuse to overwrite an external change like catalogs do.
+        let source_meta_hash = crate::metadata::read_capped_text(
+            &crate::metadata::project_meta_path(&root),
+            1024 * 1024,
+        )
+        .map(|t| crate::metadata::stable_hash(&t));
         // Restore untranslated-seed bookkeeping so source copies made by
         // scaffolding/syncing in an earlier session still count as
         // Missing after a reopen. A seed is only honored while the
-        // target part text still equals the source text — stale records
-        // (external edits, crash between catalog and metadata writes)
-        // are dropped silently instead of masking real translations.
+        // target part text still equals the source text (current, or
+        // the hash recorded when the seed was created — a moved source
+        // must not strand its copies as fake translations) — stale
+        // records (external edits, crash between catalog and metadata
+        // writes) are dropped silently instead of masking real work.
         let mut state = crate::metadata::StateStore::load(&root);
         let keep: BTreeSet<crate::metadata::SeedKey> = state
             .seeds()
             .iter()
-            .filter(|seed| seed_still_copied(&locales, &source_locale, seed))
+            .filter(|seed| {
+                seed_still_copied(&locales, &source_locale, seed, state.seed_source_hash(seed))
+            })
             .cloned()
             .collect();
         state.retain_seeds(&keep);
@@ -661,12 +963,23 @@ impl Project {
         // writes them out as JSON and future opens need no migration).
         let mut approvals: BTreeMap<crate::metadata::ApprovalKey, crate::metadata::ApprovalRecord> =
             BTreeMap::new();
+        let mut approval_hashes: BTreeMap<(String, PathBuf), Option<u64>> = BTreeMap::new();
         for (code, locale) in &locales {
             if *code == source_locale {
                 continue;
             }
             for (rel, file) in &locale.files {
-                for (id, record) in crate::metadata::load_approvals_for(&file.path) {
+                let approvals_path = crate::metadata::approvals_path_for_catalog(&file.path);
+                let text = crate::metadata::read_capped_text(
+                    &approvals_path,
+                    crate::metadata::MAX_METADATA_BYTES,
+                );
+                approval_hashes.insert(
+                    (code.clone(), rel.clone()),
+                    text.as_ref().map(|t| crate::metadata::stable_hash(t)),
+                );
+                let Some(text) = text else { continue };
+                for (id, record) in crate::metadata::parse_approvals_json_for(&text, code, rel) {
                     approvals.insert(
                         crate::metadata::ApprovalKey {
                             locale: code.clone(),
@@ -699,11 +1012,57 @@ impl Project {
             approvals,
             approvals_dirty,
             locales,
+            warnings,
+            generation: 0,
+            approval_hashes,
+            source_meta_hash,
+            duplicate_cache: std::cell::RefCell::new(BTreeMap::new()),
         })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Non-fatal problems found while opening (skipped catalogs, …).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Content generation, bumped on every mutation. Cache key for
+    /// derived views (UI rows/statistics) so they need not recompute
+    /// from scratch on every frame.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation += 1;
+        self.duplicate_cache.borrow_mut().clear();
+    }
+
+    /// Duplicate entry keys in one target catalog (cached per
+    /// generation — validation would otherwise rescan per entry).
+    pub fn duplicate_keys_for(&self, locale: &str, rel: &Path) -> Vec<EntryKey> {
+        let cache_key = (locale.to_string(), rel.to_path_buf());
+        if let Some(cached) = self.duplicate_cache.borrow().get(&cache_key) {
+            return cached.clone();
+        }
+        let computed = self
+            .file_for(locale, rel)
+            .map(|f| f.duplicate_keys())
+            .unwrap_or_default();
+        self.duplicate_cache
+            .borrow_mut()
+            .insert(cache_key, computed.clone());
+        computed
+    }
+
+    /// Number of (non-term) source entries in one catalog file.
+    pub fn source_file_message_total(&self, rel: &Path) -> usize {
+        self.source_file(rel)
+            .map(|f| f.message_count())
+            .unwrap_or(0)
     }
 
     pub fn locales_root(&self) -> &Path {
@@ -745,7 +1104,10 @@ impl Project {
             for file in locale.files.values() {
                 paths.push((file.path.clone(), file.path.clone()));
                 let approvals = crate::metadata::approvals_path_for_catalog(&file.path);
-                if approvals.exists() {
+                // Only approvals resolving inside the root may be
+                // uploaded; a symlinked approvals file pointing outside
+                // must not leak outside content into a push.
+                if approvals.exists() && ensure_contained(&self.root, &approvals).is_ok() {
                     paths.push((approvals.clone(), approvals));
                 }
             }
@@ -840,9 +1202,26 @@ impl Project {
         if !self.locales.contains_key(code) {
             return Err(ProjectError::UnknownLocale(code.to_string()));
         }
+        // Refuse to overwrite a project.meta changed externally since
+        // load, mirroring the catalog conflict check.
+        let meta_path = crate::metadata::project_meta_path(&self.root);
+        let exists = fs::symlink_metadata(&meta_path).is_ok();
+        let current = crate::metadata::read_capped_text(&meta_path, 1024 * 1024)
+            .map(|t| crate::metadata::stable_hash(&t));
+        let unchanged = match (exists, current, self.source_meta_hash) {
+            (false, _, None) => true,
+            (true, Some(cur), Some(loaded)) => cur == loaded,
+            _ => false,
+        };
+        if !unchanged {
+            return Err(ProjectError::Conflict(meta_path));
+        }
         crate::metadata::save_source_locale(&self.root, code)?;
+        self.source_meta_hash = crate::metadata::read_capped_text(&meta_path, 1024 * 1024)
+            .map(|t| crate::metadata::stable_hash(&t));
         self.source_locale = code.to_string();
         self.source_locale_saved = true;
+        self.bump_generation();
         Ok(())
     }
 
@@ -905,13 +1284,26 @@ impl Project {
             Some(file) => (file.get_entry(key), file.copied_parts(key)),
             None => (None, Vec::new()),
         };
-        validate_entry(
+        let mut validation = validate_entry(
             Some(source_entry),
             target_entry,
             &copied,
             target_locale,
             target_is_source,
-        )
+        );
+        // Duplicate ids in the target catalog make every occurrence
+        // suspect (lookups see only the first) — surface it as an error
+        // here so progress, table, and editor all agree.
+        if target_entry.is_some() && self.duplicate_keys_for(target_locale, rel).contains(key) {
+            validation.issues.push(crate::catalog::ValidationIssue {
+                severity: crate::catalog::Severity::Error,
+                message: format!("duplicate message id {key} in this catalog"),
+            });
+            if validation.status == MessageStatus::Complete {
+                validation.status = MessageStatus::Invalid;
+            }
+        }
+        validation
     }
 
     /// Refine a validation status with approval metadata. A present,
@@ -1076,6 +1468,7 @@ impl Project {
             }
             return Err(err);
         }
+        self.bump_generation();
         Ok(())
     }
 
@@ -1107,6 +1500,22 @@ impl Project {
                     rel.display()
                 )));
             };
+            // Validate before mutating anything: copying an invalid
+            // source entry would fail approval *after* the target was
+            // already rewritten, with no rollback.
+            let self_validation = validate_entry(
+                Some(source_entry),
+                Some(source_entry),
+                &[],
+                target_locale,
+                false,
+            );
+            if self_validation.status != MessageStatus::Complete {
+                return Err(ProjectError::CannotApprove(format!(
+                    "source message {key} in {} is itself invalid and cannot be kept as-is",
+                    rel.display()
+                )));
+            }
             let parts = entry_parts(source_entry);
             (
                 parts
@@ -1166,6 +1575,7 @@ impl Project {
             }
             return Err(err);
         }
+        self.bump_generation();
         Ok(())
     }
 
@@ -1183,6 +1593,22 @@ impl Project {
             .filter(|(k, _)| k.locale == target_locale && k.relative_path == rel)
             .map(|(k, record)| (k.entry_key.to_string(), *record))
             .collect();
+        // Refuse to overwrite an approvals file changed externally since
+        // load (or created externally for a catalog open didn't know).
+        let approvals_path = crate::metadata::approvals_path_for_catalog(&catalog_path);
+        let file_key = (target_locale.to_string(), rel.to_path_buf());
+        let exists_now = fs::symlink_metadata(&approvals_path).is_ok();
+        let current =
+            crate::metadata::read_capped_text(&approvals_path, crate::metadata::MAX_METADATA_BYTES)
+                .map(|t| crate::metadata::stable_hash(&t));
+        let unchanged = match self.approval_hashes.get(&file_key) {
+            Some(Some(loaded)) => exists_now && current == Some(*loaded),
+            Some(None) => !exists_now,
+            None => !exists_now,
+        };
+        if !unchanged {
+            return Err(ProjectError::Conflict(approvals_path));
+        }
         crate::metadata::save_approvals_for(
             &catalog_path,
             target_locale,
@@ -1190,8 +1616,11 @@ impl Project {
             &self.source_locale,
             &approvals,
         )?;
-        self.approvals_dirty
-            .remove(&(target_locale.to_string(), rel.to_path_buf()));
+        let after =
+            crate::metadata::read_capped_text(&approvals_path, crate::metadata::MAX_METADATA_BYTES)
+                .map(|t| crate::metadata::stable_hash(&t));
+        self.approval_hashes.insert(file_key.clone(), after);
+        self.approvals_dirty.remove(&file_key);
         Ok(())
     }
 
@@ -1286,7 +1715,31 @@ impl Project {
                 .collect(),
             None => return,
         };
+        let seeds_for_hash = seeds.clone();
         self.state.replace_seeds(locale, rel, seeds);
+        // Record the current source-part hash per seed, so reopening
+        // still honors the seed after the source text moves on.
+        let hashes: Vec<(crate::metadata::SeedKey, u64)> = {
+            let mut v = Vec::new();
+            if let Some(source_file) = self.source_file(rel) {
+                for seed in &seeds_for_hash {
+                    if let Some(entry) = source_file.get_entry(&seed.entry_key) {
+                        for (part, pattern) in entry_parts(entry) {
+                            if part == seed.part {
+                                v.push((
+                                    seed.clone(),
+                                    crate::metadata::stable_hash(&pattern_to_text(pattern)),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            v
+        };
+        for (seed, hash) in hashes {
+            self.state.set_seed_source_hash(&seed, hash);
+        }
     }
 
     /// Get (drawing from the source structure if absent) the target file
@@ -1314,6 +1767,7 @@ impl Project {
             // The scaffolded copies start untranslated — persist that so
             // they still do after a reopen. (Source locale never seeds.)
             self.sync_seeds_from_file(locale, rel);
+            self.bump_generation();
         }
         Ok(self
             .locales
@@ -1357,6 +1811,7 @@ impl Project {
             // Edited parts stop being untranslated copies; keep the
             // persisted seeds in step (written on the next save).
             self.sync_seeds_from_file(target_locale, rel);
+            self.bump_generation();
         }
         result
     }
@@ -1373,6 +1828,7 @@ impl Project {
             file.sync_from(&source_file)
         };
         self.sync_seeds_from_file(target_locale, rel);
+        self.bump_generation();
         // Syncing is a deliberate, button-level action: persist the seed
         // bookkeeping right away (best effort — a failure leaves the
         // metadata dirty for the next Save all, and load-time pruning
@@ -1521,10 +1977,16 @@ impl Project {
         }
         let source = self.source_catalog().clone();
         let dir = self.locales_root.join(&code);
-        if dir.exists() {
-            // A directory with that name exists but held no catalogs when
-            // the project was opened (or appeared since). Refuse to guess.
-            return Err(ProjectError::LocaleExists(code));
+        // Claim the directory exclusively: an existing directory (even a
+        // broken symlink, which `exists()` reports as absent) held no
+        // catalogs when opened or appeared since — refuse to guess, and
+        // never write through a pre-placed symlink.
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(ProjectError::LocaleExists(code));
+            }
+            Err(e) => return Err(io_err(&dir, &e)),
         }
         let mut files: BTreeMap<PathBuf, CatalogFile> = BTreeMap::new();
         let mut created_files: Vec<PathBuf> = Vec::new();
@@ -1533,7 +1995,7 @@ impl Project {
                 let path = dir.join(rel);
                 let mut file = CatalogFile::from_source(source_file, path.clone());
                 let text = render_file(&file)?;
-                atomic_write(&path, &text)?;
+                atomic_write_checked(&self.locales_root, &path, &text, None, false)?;
                 created_files.push(path);
                 file.mark_saved(&text);
                 files.insert(rel.clone(), file);
@@ -1541,11 +2003,14 @@ impl Project {
             Ok(())
         })();
         if let Err(err) = result {
-            // Best-effort cleanup so a failed creation leaves no half locale.
+            // Best-effort cleanup so a failed creation leaves no half
+            // locale: remove only files we created, then the (now
+            // claimed-by-us) directory itself — never recursively, so a
+            // file another process dropped in meanwhile survives.
             for path in &created_files {
                 let _ = fs::remove_file(path);
             }
-            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir(&dir);
             return Err(err);
         }
         // Record every copied part as an untranslated seed and persist
@@ -1554,12 +2019,26 @@ impl Project {
         let was_dirty = self.state.is_dirty();
         for (rel, file) in &files {
             for (entry_key, part) in file.copied_entries() {
-                self.state.add_seed(crate::metadata::SeedKey {
+                let seed = crate::metadata::SeedKey {
                     locale: code.clone(),
                     relative_path: rel.clone(),
-                    entry_key,
-                    part,
-                });
+                    entry_key: entry_key.clone(),
+                    part: part.clone(),
+                };
+                self.state.add_seed(seed.clone());
+                if let Some(hash) = source
+                    .files
+                    .get(rel)
+                    .and_then(|sf| sf.get_entry(&entry_key))
+                    .and_then(|e| {
+                        entry_parts(e)
+                            .into_iter()
+                            .find(|(p, _)| p == &part)
+                            .map(|(_, pat)| crate::metadata::stable_hash(&pattern_to_text(pat)))
+                    })
+                {
+                    self.state.set_seed_source_hash(&seed, hash);
+                }
             }
         }
         if let Err(err) = self.state.save(&self.root) {
@@ -1572,7 +2051,7 @@ impl Project {
             for path in &created_files {
                 let _ = fs::remove_file(path);
             }
-            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir(&dir);
             return Err(err);
         }
         self.locales.insert(
@@ -1583,6 +2062,7 @@ impl Project {
                 files,
             },
         );
+        self.bump_generation();
         Ok(code)
     }
 
@@ -1597,17 +2077,16 @@ impl Project {
         if !file.is_dirty() {
             return Ok(());
         }
-        if file.existed_on_disk
-            && let Some(expected_hash) = file.on_disk_hash
-        {
-            match fs::read_to_string(&file.path) {
-                Ok(current) if hash_text(&current) == expected_hash => {}
-                Ok(_) => return Err(ProjectError::Conflict(file.path.clone())),
-                Err(_) => return Err(ProjectError::Conflict(file.path.clone())),
-            }
-        }
+        // Render first (the slow part), then let the checked write
+        // re-verify the on-disk hash immediately before the rename —
+        // and, for files scaffolded in memory, refuse to clobber a
+        // file that appeared externally since open.
         let rendered = render_file(file)?;
-        atomic_write(&file.path, &rendered)?;
+        let expected_hash = file.on_disk_hash;
+        let must_exist = file.existed_on_disk;
+        let path = file.path.clone();
+        let base = self.locales_root.clone();
+        atomic_write_checked(&base, &path, &rendered, expected_hash, must_exist)?;
         file.mark_saved(&rendered);
         Ok(())
     }
@@ -1777,12 +2256,18 @@ pub fn sort_table_rows(rows: &mut [TableRow], sort: TableSort) {
     }
 }
 
-/// A persisted seed is still valid only while that exact part of the
-/// target entry still holds the source text (canonical comparison).
+/// A persisted seed is still valid while the target part still holds
+/// the source text it was copied from: either it still equals the
+/// current source text, or it hashes to the source-part hash recorded
+/// when the seed was created (`source_hash`, 0 for legacy records) —
+/// a source that moved on must not strand its old copies as counted
+/// translations. Anything else is a stale record from an external
+/// edit, dropped silently instead of masking real translations.
 fn seed_still_copied(
     locales: &BTreeMap<String, LocaleCatalog>,
     source_locale: &str,
     seed: &crate::metadata::SeedKey,
+    source_hash: u64,
 ) -> bool {
     if seed.locale == source_locale || seed.entry_key.is_term() {
         return false;
@@ -1795,12 +2280,16 @@ fn seed_still_copied(
             .find(|(part, _)| *part == seed.part)
             .map(|(_, pattern)| pattern_to_text(pattern))
     };
-    match (part_text(source_locale), part_text(&seed.locale)) {
-        (Some(source_text), Some(target_text)) => {
-            !source_text.is_empty() && source_text == target_text
-        }
-        _ => false,
+    let Some(target_text) = part_text(&seed.locale) else {
+        return false;
+    };
+    if target_text.is_empty() {
+        return false;
     }
+    if part_text(source_locale).as_deref() == Some(target_text.as_str()) {
+        return true;
+    }
+    source_hash != 0 && crate::metadata::stable_hash(&target_text) == source_hash
 }
 
 fn pick_source_locale(locales: &BTreeMap<String, LocaleCatalog>) -> Option<String> {
