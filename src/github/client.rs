@@ -29,6 +29,37 @@ pub struct RepoInfo {
     pub name: String,
     pub default_branch: String,
     pub fork: bool,
+    /// The authenticated user's repository permissions, from the
+    /// repo object's `permissions` block. This is how the engine
+    /// decides maintainer-vs-fork without the collaborators
+    /// endpoint (which needs Metadata: Read and is easy to get
+    /// wrong): `push`/`maintain`/`admin` mean direct branches.
+    pub admin: bool,
+    pub maintain: bool,
+    pub push: bool,
+    pub pull: bool,
+}
+
+impl RepoInfo {
+    pub fn can_write(&self) -> bool {
+        self.admin || self.maintain || self.push
+    }
+
+    /// Legacy-style label (`admin`/`maintain`/`write`/`read`) for
+    /// display and the ResolvedTarget record.
+    pub fn permission_label(&self) -> Option<String> {
+        if self.admin {
+            Some("admin".into())
+        } else if self.maintain {
+            Some("maintain".into())
+        } else if self.push {
+            Some("write".into())
+        } else if self.pull {
+            Some("read".into())
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,6 +104,12 @@ pub trait GitHubTransport: Send + Sync {
     fn get_repo(&self, owner: &str, repo: &str) -> GithubResult<RepoInfo>;
     /// `admin`/`maintain`/`write`/`read`/`none`, or `None` when the
     /// API has no record for this user (typical for non-members).
+    /// NOTE: the engine deliberately does not use this to decide
+    /// direct-vs-fork (the repo object's `permissions` block is
+    /// authoritative for the token user and needs no extra
+    /// permission); it remains for completeness/testing. Endpoint:
+    /// `GET /repos/{o}/{r}/collaborators/{user}/permission`
+    /// (requires Metadata: Read).
     fn get_permission(
         &self,
         owner: &str,
@@ -139,6 +176,7 @@ pub struct HttpTransport {
     token: Option<String>,
     agent: ureq::Agent,
     rate: Mutex<Option<RateLimit>>,
+    base_url: String,
 }
 
 impl HttpTransport {
@@ -154,7 +192,16 @@ impl HttpTransport {
             token,
             agent: ureq::Agent::new_with_config(config),
             rate: Mutex::new(None),
+            base_url: API_BASE.to_string(),
         }
+    }
+
+    /// Transport against a non-default API base (tests against a
+    /// local HTTP server; production always uses api.github.com).
+    pub fn with_base_url(token: Option<String>, base_url: impl Into<String>) -> Self {
+        let mut transport = Self::new(token);
+        transport.base_url = base_url.into().trim_end_matches('/').to_string();
+        transport
     }
 
     fn with_headers<T>(
@@ -244,7 +291,7 @@ impl HttpTransport {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> GithubResult<serde_json::Value> {
-        let url = format!("{API_BASE}{path}");
+        let url = format!("{}{path}", self.base_url);
         let sent = match (method, body) {
             ("GET", _) => Self::with_headers(self.agent.get(&url), &self.token)
                 .call()
@@ -294,14 +341,32 @@ impl HttpTransport {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(60);
         let message = self.scrub(&message);
+        let endpoint = format!("{method} {path}");
+        let required = required_permissions(method, path).to_string();
         match status {
             429 | 403 if remaining_zero || status == 429 => Err(GithubError::RateLimited {
                 retry_after_secs: retry_after,
+                endpoint,
+                required,
                 message,
             }),
-            401 | 403 => Err(GithubError::PermissionDenied(message)),
-            404 => Err(GithubError::NotFound(message)),
-            _ => Err(GithubError::Http { status, message }),
+            401 | 403 => Err(GithubError::PermissionDenied {
+                status,
+                endpoint,
+                required,
+                message,
+            }),
+            404 => Err(GithubError::NotFound {
+                endpoint,
+                required,
+                message,
+            }),
+            _ => Err(GithubError::Http {
+                status,
+                endpoint,
+                required,
+                message,
+            }),
         }
     }
 
@@ -343,14 +408,14 @@ impl GitHubTransport for HttpTransport {
         username: &str,
     ) -> GithubResult<Option<String>> {
         let path = format!(
-            "/repos/{}/{}/collaborator/permission/{}",
+            "/repos/{}/{}/collaborators/{}/permission",
             seg(owner),
             seg(repo),
             seg(username)
         );
         match self.request_json("GET", &path, None, true) {
             Ok(v) => Ok(Some(str_field(&v, "permission"))),
-            Err(GithubError::NotFound(_)) => Ok(None),
+            Err(GithubError::NotFound { .. }) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -364,7 +429,7 @@ impl GitHubTransport for HttpTransport {
         );
         match self.request_json("GET", &path, None, true) {
             Ok(v) => Ok(Some(str_field(&v["object"], "sha"))),
-            Err(GithubError::NotFound(_)) => Ok(None),
+            Err(GithubError::NotFound { .. }) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -391,12 +456,16 @@ impl GitHubTransport for HttpTransport {
             Ok(_) => Ok(()),
             Err(GithubError::Http {
                 status: 422,
+                endpoint,
                 message,
-            }) => Err(GithubError::HeadMoved(message)),
+                ..
+            }) => Err(GithubError::HeadMoved(format!("{endpoint}: {message}"))),
             Err(GithubError::Http {
                 status: 409,
+                endpoint,
                 message,
-            }) => Err(GithubError::HeadMoved(message)),
+                ..
+            }) => Err(GithubError::HeadMoved(format!("{endpoint}: {message}"))),
             Err(e) => Err(e),
         }
     }
@@ -615,11 +684,57 @@ impl GitHubTransport for HttpTransport {
 }
 
 fn parse_repo(v: &serde_json::Value) -> RepoInfo {
+    let perm = |field: &str| {
+        v.get("permissions")
+            .and_then(|p| p.get(field))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+    };
     RepoInfo {
         owner: str_field(&v["owner"], "login"),
         name: str_field(v, "name"),
         default_branch: str_field(v, "default_branch"),
         fork: v.get("fork").and_then(|f| f.as_bool()).unwrap_or(false),
+        admin: perm("admin"),
+        maintain: perm("maintain"),
+        push: perm("push"),
+        pull: perm("pull"),
+    }
+}
+
+/// Least-privilege permission a fine-grained token needs for an
+/// endpoint, used only to make failures actionable in errors.
+pub fn required_permissions(method: &str, path: &str) -> &'static str {
+    let write = method != "GET";
+    if path.contains("/collaborators/") && path.contains("/permission") {
+        "Metadata: Read"
+    } else if path.contains("/pulls") {
+        if write {
+            "Pull requests: Read and write (+ Contents: Read and write)"
+        } else {
+            "Pull requests: Read"
+        }
+    } else if path.contains("/forks") {
+        "Contents: Read and write on your fork (select the fork repository in the token)"
+    } else if path.contains("/git/refs")
+        || path.contains("/git/ref/")
+        || path.contains("/git/blobs")
+        || path.contains("/git/trees")
+        || path.contains("/git/commits")
+    {
+        if write {
+            "Contents: Read and write"
+        } else {
+            "Contents: Read"
+        }
+    } else if path.contains("/compare/") {
+        "Contents: Read"
+    } else if path == "/user" {
+        "a valid token"
+    } else if path.starts_with("/repos/") && path.matches('/').count() == 3 {
+        "Metadata: Read, with this repository selected in the token"
+    } else {
+        "the endpoint's documented repository permission"
     }
 }
 
@@ -666,4 +781,43 @@ fn branch_path(branch: &str) -> String {
     // Compare heads may be `user:branch`; encoding `:` is accepted
     // by the compare endpoint, slashes must survive.
     branch.split('/').map(seg).collect::<Vec<_>>().join("/")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_permissions_match_endpoints() {
+        assert_eq!(
+            required_permissions("GET", "/repos/a/b/collaborators/u/permission"),
+            "Metadata: Read"
+        );
+        assert!(required_permissions("PATCH", "/repos/a/b/git/refs/heads/x").contains("Contents"));
+        assert!(required_permissions("GET", "/repos/a/b/git/trees/x").contains("Contents: Read"));
+        assert!(required_permissions("POST", "/repos/a/b/pulls").contains("Pull requests"));
+        assert!(required_permissions("GET", "/repos/a/b").contains("Metadata"));
+        assert!(required_permissions("POST", "/repos/a/b/forks").contains("fork"));
+    }
+
+    #[test]
+    fn parse_repo_reads_permissions_block() {
+        let v: serde_json::Value = serde_json::json!({
+            "name": "app",
+            "owner": {"login": "acme"},
+            "default_branch": "main",
+            "fork": false,
+            "permissions": {"admin": false, "maintain": true, "push": true, "pull": true}
+        });
+        let repo = parse_repo(&v);
+        assert!(repo.can_write());
+        assert_eq!(repo.permission_label().as_deref(), Some("maintain"));
+
+        let read_only: serde_json::Value = serde_json::json!({
+            "name": "app", "owner": {"login": "acme"}, "default_branch": "main",
+            "permissions": {"pull": true}
+        });
+        let repo = parse_repo(&read_only);
+        assert!(!repo.can_write());
+        assert_eq!(repo.permission_label().as_deref(), Some("read"));
+    }
 }

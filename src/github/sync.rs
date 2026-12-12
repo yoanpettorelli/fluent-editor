@@ -210,6 +210,14 @@ fn fetch_text<T: GitHubTransport>(
     })
 }
 
+fn branch_not_found(owner: &str, repo: &str, branch: &str) -> GithubError {
+    GithubError::NotFound {
+        endpoint: format!("GET /repos/{owner}/{repo}/git/ref/heads/{branch}"),
+        required: "Contents: Read".into(),
+        message: format!("branch {branch} not found (empty repository?)"),
+    }
+}
+
 /// Validate credentials and discover the remote layout (Connect).
 pub fn validate_and_discover<T: GitHubTransport>(
     transport: &T,
@@ -218,8 +226,11 @@ pub fn validate_and_discover<T: GitHubTransport>(
     config.validate()?;
     let user = transport.get_user()?;
     let upstream = get_upstream_repo(transport, config)?;
-    let permission = transport.get_permission(&config.owner, &config.repo, &user.login)?;
-    let target_kind = decide_target_kind(config.target_mode, permission.as_deref());
+    // Direct-vs-fork comes from the repo object's `permissions`
+    // block (already fetched above) — never from the collaborators
+    // endpoint, whose failure must not block Connect/Sync.
+    let target_kind = decide_target_kind(config.target_mode, &upstream);
+    let permission = upstream.permission_label();
     let base_branch = config
         .base_branch
         .clone()
@@ -232,11 +243,7 @@ pub fn validate_and_discover<T: GitHubTransport>(
     }
     let base_head = transport
         .get_ref_sha(&config.owner, &config.repo, &base_branch)?
-        .ok_or_else(|| {
-            GithubError::NotFound(format!(
-                "branch {base_branch} not found (empty repository?)"
-            ))
-        })?;
+        .ok_or_else(|| branch_not_found(&config.owner, &config.repo, &base_branch))?;
     sha256_check(&base_head, "repository")?;
     let entries = fetch_tree_entries(transport, &config.owner, &config.repo, &base_head)?;
     let discovered = discover::discover(
@@ -313,11 +320,7 @@ pub fn import_catalogs<T: GitHubTransport>(
     }
     let base_head = transport
         .get_ref_sha(&config.owner, &config.repo, &base_branch)?
-        .ok_or_else(|| {
-            GithubError::NotFound(format!(
-                "branch {base_branch} not found (empty repository?)"
-            ))
-        })?;
+        .ok_or_else(|| branch_not_found(&config.owner, &config.repo, &base_branch))?;
     sha256_check(&base_head, "repository")?;
     let entries = fetch_tree_entries(transport, &config.owner, &config.repo, &base_head)?;
     let discovered = discover::discover(
@@ -386,22 +389,30 @@ fn get_upstream_repo<T: GitHubTransport>(
     transport
         .get_repo(&config.owner, &config.repo)
         .map_err(|e| match e {
-            GithubError::NotFound(_) => GithubError::PermissionDenied(format!(
-                "repository {}/{} was not found, or the token has no access to it (select this repository in the token)",
-                config.owner, config.repo
-            )),
+            GithubError::NotFound { .. } => GithubError::PermissionDenied {
+                status: 404,
+                endpoint: format!("GET /repos/{}/{}", config.owner, config.repo),
+                required: "Metadata: Read, with this repository selected in the token".into(),
+                message: format!(
+                    "repository {}/{} was not found, or the token has no access to it (select this repository in the token)",
+                    config.owner, config.repo
+                ),
+            },
             other => other,
         })
 }
 
-fn decide_target_kind(mode: TargetMode, permission: Option<&str>) -> TargetKind {
+fn decide_target_kind(mode: TargetMode, upstream: &RepoInfo) -> TargetKind {
     match mode {
         TargetMode::Direct => TargetKind::Direct,
         TargetMode::Fork => TargetKind::Fork,
-        TargetMode::Auto => match permission {
-            Some("admin" | "maintain" | "write") => TargetKind::Direct,
-            _ => TargetKind::Fork,
-        },
+        TargetMode::Auto => {
+            if upstream.can_write() {
+                TargetKind::Direct
+            } else {
+                TargetKind::Fork
+            }
+        }
     }
 }
 
@@ -443,8 +454,7 @@ fn compute_plan<T: GitHubTransport>(
     config_in.validate()?;
     let user = transport.get_user()?;
     let upstream = get_upstream_repo(transport, config_in)?;
-    let permission = transport.get_permission(&config_in.owner, &config_in.repo, &user.login)?;
-    let kind = decide_target_kind(config_in.target_mode, permission.as_deref());
+    let kind = decide_target_kind(config_in.target_mode, &upstream);
 
     let (target_owner, target_repo) = match kind {
         TargetKind::Direct => (config_in.owner.clone(), config_in.repo.clone()),
@@ -460,7 +470,7 @@ fn compute_plan<T: GitHubTransport>(
         target_repo: target_repo.clone(),
         kind,
         username: user.login.clone(),
-        permission: permission.clone(),
+        permission: upstream.permission_label(),
     };
 
     let base_branch = config_in
@@ -475,11 +485,7 @@ fn compute_plan<T: GitHubTransport>(
     }
     let base_head = transport
         .get_ref_sha(&config_in.owner, &config_in.repo, &base_branch)?
-        .ok_or_else(|| {
-            GithubError::NotFound(format!(
-                "branch {base_branch} not found (empty repository?)"
-            ))
-        })?;
+        .ok_or_else(|| branch_not_found(&config_in.owner, &config_in.repo, &base_branch))?;
     sha256_check(&base_head, "repository")?;
 
     let sync_locale: Option<String> = match &config_in.branch_mode {

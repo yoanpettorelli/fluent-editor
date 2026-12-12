@@ -122,6 +122,10 @@ impl FakeRepo {
             name: self.name.clone(),
             default_branch: self.default_branch.clone(),
             fork: self.fork,
+            admin: false,
+            maintain: false,
+            push: false,
+            pull: false,
         }
     }
 }
@@ -189,7 +193,11 @@ impl FakeTransport {
             .unwrap()
             .get(&(owner.to_string(), repo.to_string()))
             .cloned()
-            .ok_or_else(|| fluent_editor::github::GithubError::NotFound(format!("{owner}/{repo}")))
+            .ok_or_else(|| fluent_editor::github::GithubError::NotFound {
+                endpoint: format!("GET /repos/{owner}/{repo}"),
+                required: "Metadata: Read".into(),
+                message: format!("{owner}/{repo}"),
+            })
     }
 
     fn tree_paths(&self, owner: &str, repo: &str, branch: &str) -> BTreeMap<String, String> {
@@ -218,7 +226,11 @@ impl FakeTransport {
 type GithubTestResult<T> = Result<T, fluent_editor::github::GithubError>;
 
 fn not_found(what: &str) -> fluent_editor::github::GithubError {
-    fluent_editor::github::GithubError::NotFound(what.to_string())
+    fluent_editor::github::GithubError::NotFound {
+        endpoint: what.to_string(),
+        required: "Contents: Read".into(),
+        message: what.to_string(),
+    }
 }
 
 impl GitHubTransport for FakeTransport {
@@ -229,7 +241,31 @@ impl GitHubTransport for FakeTransport {
     }
 
     fn get_repo(&self, owner: &str, repo: &str) -> GithubTestResult<RepoInfo> {
-        Ok(self.repo(owner, repo)?.info())
+        let mut info = self.repo(owner, repo)?.info();
+        // Mirror the real API: the repo object's permissions block
+        // reflects the authenticated user's role for this repo.
+        match self.permission.as_deref() {
+            Some("admin") => {
+                info.admin = true;
+                info.maintain = true;
+                info.push = true;
+                info.pull = true;
+            }
+            Some("maintain") => {
+                info.maintain = true;
+                info.push = true;
+                info.pull = true;
+            }
+            Some("write") => {
+                info.push = true;
+                info.pull = true;
+            }
+            Some("read") => {
+                info.pull = true;
+            }
+            _ => {}
+        }
+        Ok(info)
     }
 
     fn get_permission(
@@ -258,6 +294,8 @@ impl GitHubTransport for FakeTransport {
         if repo.refs.contains_key(branch) {
             return Err(fluent_editor::github::GithubError::Http {
                 status: 422,
+                endpoint: "POST /repos/{owner}/{repo}/git/refs".into(),
+                required: "Contents: Read and write".into(),
                 message: "Reference already exists".into(),
             });
         }
@@ -583,6 +621,8 @@ impl GitHubTransport for FakeTransport {
         if fake_repo.prs.iter().any(|p| p.head == head) {
             return Err(fluent_editor::github::GithubError::Http {
                 status: 422,
+                endpoint: "POST /repos/{owner}/{repo}/pulls".into(),
+                required: "Pull requests: Read and write".into(),
                 message: "A pull request already exists".into(),
             });
         }

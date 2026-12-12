@@ -24,6 +24,10 @@ use std::fmt;
 
 /// Errors surfaced by GitHub sync. Messages are user-facing and must
 /// never contain credentials (the HTTP layer redacts the token).
+/// API errors carry the failing endpoint (`METHOD /path`), the HTTP
+/// status, and the permission the endpoint needs, so a failure like
+/// GitHub's "Resource not accessible by personal access token" is
+/// actionable without exposing the token itself.
 #[derive(Debug)]
 pub enum GithubError {
     InvalidConfig(String),
@@ -31,12 +35,25 @@ pub enum GithubError {
     Transport(String),
     Http {
         status: u16,
+        endpoint: String,
+        required: String,
         message: String,
     },
-    PermissionDenied(String),
-    NotFound(String),
+    PermissionDenied {
+        status: u16,
+        endpoint: String,
+        required: String,
+        message: String,
+    },
+    NotFound {
+        endpoint: String,
+        required: String,
+        message: String,
+    },
     RateLimited {
         retry_after_secs: u64,
+        endpoint: String,
+        required: String,
         message: String,
     },
     HeadMoved(String),
@@ -51,17 +68,40 @@ impl fmt::Display for GithubError {
             GithubError::InvalidConfig(msg) => write!(f, "Invalid GitHub configuration: {msg}"),
             GithubError::Io(msg) => write!(f, "GitHub sync file error: {msg}"),
             GithubError::Transport(msg) => write!(f, "GitHub connection failed: {msg}"),
-            GithubError::Http { status, message } => {
-                write!(f, "GitHub API error ({status}): {message}")
-            }
-            GithubError::PermissionDenied(msg) => write!(f, "Permission denied: {msg}"),
-            GithubError::NotFound(msg) => write!(f, "Not found: {msg}"),
-            GithubError::RateLimited {
-                retry_after_secs,
+            GithubError::Http {
+                status,
+                endpoint,
+                required,
                 message,
             } => write!(
                 f,
-                "GitHub rate limit reached; retry in {retry_after_secs}s ({message})"
+                "GitHub API error ({status}) on {endpoint}: {message} (requires: {required})"
+            ),
+            GithubError::PermissionDenied {
+                status,
+                endpoint,
+                required,
+                message,
+            } => write!(
+                f,
+                "Permission denied ({status}) on {endpoint}: {message} (requires: {required})"
+            ),
+            GithubError::NotFound {
+                endpoint,
+                required,
+                message,
+            } => write!(
+                f,
+                "Not found (404) on {endpoint}: {message} (requires: {required})"
+            ),
+            GithubError::RateLimited {
+                retry_after_secs,
+                endpoint,
+                required,
+                message,
+            } => write!(
+                f,
+                "GitHub rate limit reached on {endpoint}; retry in {retry_after_secs}s (requires: {required}; {message})"
             ),
             GithubError::HeadMoved(msg) => write!(f, "Branch moved on GitHub: {msg}"),
             GithubError::Conflict(msg) => write!(f, "Sync conflict: {msg}"),
@@ -92,4 +132,36 @@ pub type GithubResult<T> = Result<T, GithubError>;
 
 pub(crate) fn invalid(message: impl Into<String>) -> GithubError {
     GithubError::InvalidConfig(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_errors_show_endpoint_status_and_required_permission() {
+        let err = GithubError::PermissionDenied {
+            status: 403,
+            endpoint: "GET /repos/acme/app/git/refs/heads/main".into(),
+            required: "Contents: Read and write".into(),
+            message: "Resource not accessible by personal access token".into(),
+        };
+        let text = err.to_string();
+        assert!(text.contains("403"), "{text}");
+        assert!(
+            text.contains("GET /repos/acme/app/git/refs/heads/main"),
+            "{text}"
+        );
+        assert!(text.contains("Contents: Read and write"), "{text}");
+        assert!(text.contains("Resource not accessible"), "{text}");
+
+        let http = GithubError::Http {
+            status: 422,
+            endpoint: "POST /repos/acme/app/pulls".into(),
+            required: "Pull requests: Read and write".into(),
+            message: "Validation Failed".into(),
+        }
+        .to_string();
+        assert!(http.contains("422") && http.contains("/pulls"), "{http}");
+    }
 }
