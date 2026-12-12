@@ -138,10 +138,20 @@ or the token expired.
 
 Target resolution (per sync, from the token's user):
 
-1. `GET /repos/{owner}/{repo}/collaborator/permission/{user}` —
-   `admin`/`maintain`/`write` ⇒ **direct** (upstream) target.
+1. The repo object's `permissions` block from
+   `GET /repos/{owner}/{repo}` (already fetched):
+   `admin`/`maintain`/`push` ⇒ **direct** (upstream) target.
 2. Otherwise ⇒ **fork** target: ensure `<user>/<repo>` exists
    (`POST /repos/{owner}/{repo}/forks` if needed), push there.
+
+The collaborators-permission endpoint is deliberately **not**
+used for this: an earlier build called a malformed variant of it
+(`/collaborator/permission/{user}` instead of
+`/collaborators/{user}/permission`), which GitHub answers with
+`403 Resource not accessible by personal access token`, aborting
+the whole sync. Even spelled correctly it would be an unnecessary
+dependency (it needs Metadata: Read and adds a failure mode) when
+the repo response above already carries the token user's role.
 
 `target: auto|direct|fork` in the local config overrides the
 auto-detection (e.g. a maintainer who prefers contributing via
@@ -195,7 +205,7 @@ in memory before any file is written, then the project reloads.
 
 | Purpose | Endpoint |
 |---|---|
-| Identity / permissions | `GET /user`, `GET /repos/{o}/{r}`, `GET …/collaborator/permission/{u}` |
+| Identity / permissions | `GET /user`, `GET /repos/{o}/{r}` (role from its `permissions` block) |
 | Heads / compare | `GET …/git/ref/heads/{b}`, `GET …/compare/{base}...{head}` |
 | Manifest | `GET …/git/trees/{sha}?recursive=1` (subtree walk if `truncated`) |
 | Download | `GET …/git/blobs/{sha}` (base64 → bytes, SHA-1 verified, strict UTF-8) |
@@ -207,6 +217,13 @@ Host is pinned to `https://api.github.com` (a cloned folder's
 config must never redirect the token); Authorization headers are
 never sent to redirect targets, because downloads go through
 blobs, not signed URLs.
+
+API failures are displayed with the failing endpoint
+(`METHOD /path`), the HTTP status, and the least-privilege
+permission that endpoint needs (e.g. Contents: Read and write for
+git writes, Pull requests: Read and write for PR creation,
+Metadata: Read for repo lookup) — GitHub's own message is preserved
+and the token is redacted before display.
 
 Limits respected: authenticated 5,000 req/hr shared budget
 (typical sync: 10–30 requests), `Retry-After`/reset handling with
