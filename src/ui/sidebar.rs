@@ -23,7 +23,10 @@ use super::theme::{
 /// Estimated height of the fixed actions block at the bottom of the
 /// sidebar (path label + two button rows + spacing); the files list
 /// scrolls in whatever space remains above it.
+#[cfg(not(feature = "github"))]
 const ACTIONS_HEIGHT: f32 = 134.0;
+#[cfg(feature = "github")]
+const ACTIONS_HEIGHT: f32 = 222.0;
 
 impl FluentEditorApp {
     pub fn sidebar(&mut self, ui: &mut Ui) {
@@ -226,6 +229,73 @@ impl FluentEditorApp {
                 self.save();
             }
         });
+
+        #[cfg(feature = "github")]
+        {
+            ui.add_space(8.0);
+            section_title(ui, "GITHUB");
+            ui.add_space(4.0);
+            let ctx = ui.ctx().clone();
+            match &self.github.config {
+                Some(config) => {
+                    let label = format!("{}/{}", config.owner, config.repo);
+                    let response =
+                        ui.add(egui::Label::new(text(label.clone(), 11.5, MUTED)).truncate());
+                    response.on_hover_text(label);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(egui::Button::new(semi("Sync…", 12.0, INK)).small())
+                            .clicked()
+                        {
+                            self.open_sync(&ctx);
+                        }
+                        if ui
+                            .add(egui::Button::new(semi("Connect…", 12.0, MUTED)).small())
+                            .clicked()
+                        {
+                            self.open_connect();
+                        }
+                    });
+                }
+                None => {
+                    if ui
+                        .add(egui::Button::new(semi("Connect…", 12.0, MUTED)).small())
+                        .clicked()
+                    {
+                        self.open_connect();
+                    }
+                }
+            }
+            if let Some(notice) = self.github.notice().map(str::to_string) {
+                let color = if self.github.notice_is_error() {
+                    MISSING
+                } else {
+                    MUTED
+                };
+                ui.horizontal(|ui| {
+                    let response =
+                        ui.add(egui::Label::new(text(notice.clone(), 11.5, color)).truncate());
+                    response.on_hover_text(notice);
+                    if ui
+                        .add(
+                            egui::Button::new(semi("✕", 11.0, MUTED))
+                                .frame(false)
+                                .small(),
+                        )
+                        .clicked()
+                    {
+                        self.github.clear_notice();
+                    }
+                });
+            }
+            if let Some(url) = self.github.pr_url().map(str::to_string)
+                && ui
+                    .add(egui::Button::new(semi("Open pull request ↗", 11.5, ACCENT)).small())
+                    .clicked()
+            {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
     }
 
     /// One language block header: the locale code as a clickable row

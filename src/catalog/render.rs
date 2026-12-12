@@ -205,6 +205,7 @@ fn segment_lines(lines: &[String]) -> Vec<Segment> {
 /// three-way merge guard: when both sides changed these lines
 /// differently, merging entry contents onto one substrate could
 /// silently drop the other side's formatting.
+#[cfg(feature = "github")]
 pub(crate) fn raw_lines_outside_entries(text: &str) -> Vec<String> {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let (lines, _) = segment_text(text, newline);

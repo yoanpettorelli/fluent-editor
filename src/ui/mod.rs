@@ -6,6 +6,8 @@
 mod app;
 mod dialogs;
 mod editor;
+#[cfg(feature = "github")]
+mod github;
 mod layout;
 mod overview;
 mod sidebar;

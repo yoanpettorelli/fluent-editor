@@ -154,6 +154,8 @@ pub struct FluentEditorApp {
     pub pending_open: Option<PathBuf>,
     pub confirm_reload: bool,
     pub confirm_quit: bool,
+    #[cfg(feature = "github")]
+    pub github: super::github::GithubUiState,
     #[cfg(feature = "screenshot")]
     pub screenshot_path: Option<PathBuf>,
     #[cfg(feature = "screenshot")]
@@ -198,6 +200,8 @@ impl FluentEditorApp {
             pending_open: None,
             confirm_reload: false,
             confirm_quit: false,
+            #[cfg(feature = "github")]
+            github: super::github::GithubUiState::new(),
             #[cfg(feature = "screenshot")]
             screenshot_path: std::env::var_os("FLUENT_EDITOR_SCREENSHOT").map(PathBuf::from),
             #[cfg(feature = "screenshot")]
@@ -271,6 +275,8 @@ impl FluentEditorApp {
                     self.source_picker_error = None;
                 }
                 self.show_source_picker = prompt;
+                #[cfg(feature = "github")]
+                self.github.load_for_project(project.root());
                 self.project = Some(project);
                 self.pending_open = None;
                 self.error = None;
@@ -695,6 +701,8 @@ impl eframe::App for FluentEditorApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         #[cfg(feature = "screenshot")]
         self.maybe_screenshot(ui);
+        #[cfg(feature = "github")]
+        self.github_poll(ui.ctx());
         self.handle_shortcuts(ui);
         if ui.ctx().input(|i| i.viewport().close_requested())
             && self.is_dirty()
@@ -732,6 +740,8 @@ impl eframe::App for FluentEditorApp {
         self.new_language_dialog(ui.ctx());
         self.confirm_dialogs(ui.ctx());
         self.source_picker_dialog(ui.ctx());
+        #[cfg(feature = "github")]
+        self.github_dialogs(ui.ctx());
     }
 }
 
