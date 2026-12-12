@@ -192,6 +192,7 @@ fn fetch_tree_entries<T: GitHubTransport>(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_tree<T: GitHubTransport>(
     transport: &T,
     owner: &str,
