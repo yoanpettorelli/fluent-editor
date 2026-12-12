@@ -10,6 +10,7 @@ mod editor;
 mod github;
 mod layout;
 mod overview;
+mod recent;
 mod sidebar;
 mod table;
 mod theme;

@@ -17,7 +17,10 @@ use fluent_editor::project::Project;
 
 #[cfg(feature = "github")]
 use super::theme::secondary_button;
-use super::theme::{BG, INK, MISSING, MUTED, SURFACE, bold, ghost_button, primary_button, text};
+use super::theme::{
+    BG, INK, MISSING, MUTED, SURFACE, bold, ghost_button, nav_item, primary_button, section_title,
+    text,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusFilter {
@@ -154,6 +157,7 @@ pub struct FluentEditorApp {
     pub new_language_input: String,
     pub new_language_error: Option<String>,
     pub pending_open: Option<PathBuf>,
+    pub recents: super::recent::RecentProjects,
     pub confirm_reload: bool,
     pub confirm_quit: bool,
     #[cfg(feature = "github")]
@@ -200,6 +204,7 @@ impl FluentEditorApp {
             new_language_input: String::new(),
             new_language_error: None,
             pending_open: None,
+            recents: super::recent::RecentProjects::load(),
             confirm_reload: false,
             confirm_quit: false,
             #[cfg(feature = "github")]
@@ -280,6 +285,9 @@ impl FluentEditorApp {
                 #[cfg(feature = "github")]
                 self.github.load_for_project(project.root());
                 self.project = Some(project);
+                if let Some(opened) = self.project.as_ref() {
+                    self.recents.record(opened.root());
+                }
                 self.pending_open = None;
                 self.error = None;
             }
@@ -767,6 +775,35 @@ impl FluentEditorApp {
                 if ui.add(secondary_button("Open from GitHub…")).clicked() {
                     self.open_import();
                 }
+            }
+            if !self.recents.paths().is_empty() {
+                ui.add_space(24.0);
+                ui.scope(|ui| {
+                    ui.set_width(ui.available_width().clamp(0.0, 460.0));
+                    section_title(ui, "RECENT PROJECTS");
+                    ui.add_space(4.0);
+                    let recents = self.recents.paths().to_vec();
+                    let mut clicked: Option<PathBuf> = None;
+                    for path in &recents {
+                        let name = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let response = nav_item(ui, &name, false);
+                        let was_clicked = response.clicked();
+                        response.on_hover_text(path.display().to_string());
+                        if was_clicked {
+                            clicked = Some(path.clone());
+                        }
+                    }
+                    if let Some(path) = clicked {
+                        self.open_path(&path);
+                        if self.project.is_none() {
+                            // The folder vanished since it was recorded.
+                            self.recents.remove(&path);
+                        }
+                    }
+                });
             }
             if let Some(error) = self.error.clone() {
                 ui.add_space(16.0);
