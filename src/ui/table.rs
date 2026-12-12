@@ -621,7 +621,7 @@ impl FluentEditorApp {
                             || rel != &request.rel
                             || key != &request.key.to_string()
                     });
-                if !(replacing && !self.editing_table_text.is_empty()) {
+                if !replacing || self.editing_table_text.is_empty() {
                     self.editing_table_seed = request.text.clone();
                     self.editing_table_cell =
                         Some((request.locale, request.rel, request.key.to_string()));
