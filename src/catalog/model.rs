@@ -883,6 +883,10 @@ impl CatalogFile {
     /// Record that an entry's AST comment was changed directly (the
     /// three-way merge does this), so the renderer splices the new
     /// comment lines in instead of copying the loaded ones verbatim.
+    // The only production caller is the GitHub merge (feature-gated);
+    // renderer tests also use it. `allow` (not `expect`) because the
+    // lint only fires without the feature.
+    #[allow(dead_code)]
     pub(crate) fn note_entry_comment_changed(&mut self, key: &EntryKey) {
         self.mark_modified(key);
     }
