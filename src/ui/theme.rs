@@ -1,6 +1,5 @@
-//! Design tokens and shared widgets, following the mockups in
-//! `design/` (see `design/fluent-editor-egui.md` §1): everything is
-//! flat — no shadows or gradients, one 8px corner radius, 1px borders.
+//! Design tokens and shared widgets: everything is flat — no shadows
+//! or gradients, one 8px corner radius, 1px borders.
 
 use eframe::egui::{
     Align2, Button, Color32, ComboBox, Context, CornerRadius, FontData, FontDefinitions,

@@ -218,7 +218,7 @@ pub struct FluentEditorApp {
 
 impl FluentEditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_project: Option<PathBuf>) -> Self {
-        // Flat light theme, Inter fonts and mockup spacing (design/).
+        // Flat light theme, Inter fonts and mockup spacing.
         super::theme::apply(&cc.egui_ctx);
 
         let mut app = Self {
