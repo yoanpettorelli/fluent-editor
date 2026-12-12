@@ -4,8 +4,8 @@
 
 use eframe::egui::{
     Align2, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Frame, Margin, Painter, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextStyle, Theme,
-    Ui, Visuals, pos2, vec2,
+    Frame, Margin, Painter, Rect, Response, RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit,
+    TextStyle, Theme, Ui, Visuals, Window, pos2, vec2,
 };
 
 use fluent_editor::catalog::{MessageStatus, Severity};
@@ -111,9 +111,11 @@ pub fn apply(ctx: &Context) {
         style.spacing.item_spacing = vec2(8.0, 8.0);
         style.spacing.button_padding = vec2(14.0, 8.0);
         style.spacing.interact_size.y = 36.0;
+        // Window titles use this style; 32pt was oversized next to
+        // the 14pt body text, so headings sit one step above body.
         style
             .text_styles
-            .insert(TextStyle::Heading, FontId::new(32.0, bold_family()));
+            .insert(TextStyle::Heading, FontId::new(20.0, semibold_family()));
         style
             .text_styles
             .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
@@ -200,6 +202,70 @@ fn load_fonts(ctx: &Context) {
         .to_vec(),
     );
     ctx.set_fonts(fonts);
+}
+
+/// Modal window in the design system: white fill, 1px border, 8px
+/// radius, no shadow, modest 16pt semibold title (egui's default
+/// window title uses the oversized Heading style).
+pub fn dialog_window(title: &str) -> Window<'static> {
+    Window::new(semi(title, 16.0, INK))
+        .collapsible(false)
+        .resizable(false)
+        .frame(
+            Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(16))
+                .shadow(Shadow::NONE),
+        )
+}
+
+/// Primary action: accent fill, white semibold text.
+pub fn primary_button(label: &str) -> Button<'static> {
+    Button::new(semi(label, 14.0, Color32::WHITE))
+        .fill(ACCENT)
+        .stroke(Stroke::new(1.0, ACCENT))
+        .corner_radius(CornerRadius::same(8))
+}
+
+/// Secondary action: white fill, ink text, bordered.
+pub fn secondary_button(label: &str) -> Button<'static> {
+    Button::new(semi(label, 14.0, INK))
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8))
+}
+
+/// Destructive-adjacent action: white fill, red text/border.
+pub fn danger_button(label: &str) -> Button<'static> {
+    Button::new(semi(label, 14.0, MISSING))
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, MISSING))
+        .corner_radius(CornerRadius::same(8))
+}
+
+/// Frameless inline action (links/labels that act as buttons).
+pub fn ghost_button(label: &str, color: Color32) -> Button<'static> {
+    Button::new(semi(label, 13.5, color)).frame(false)
+}
+
+/// Bordered single-line text input matching card inputs.
+pub fn text_input(text: &mut String) -> TextEdit<'_> {
+    TextEdit::singleline(text).frame(input_frame())
+}
+
+fn input_frame() -> Frame {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+}
+
+/// Error text in the design system's red.
+pub fn error_label(ui: &mut Ui, value: impl Into<String>) {
+    ui.label(semi(value.into(), 12.5, MISSING));
 }
 
 /// Sidebar navigation entry: full-width row, soft accent background

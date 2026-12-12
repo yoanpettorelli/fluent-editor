@@ -1,12 +1,14 @@
 //! Modal dialogs: create-language and destructive-action confirmations.
 
-use eframe::egui::{self, Context, Key, RichText, TextEdit};
+use eframe::egui::{self, Context, Key};
 
 use fluent_editor::project::validate_locale_code;
 
 use super::app::FluentEditorApp;
-use super::theme::{ACCENT, status_color};
-use fluent_editor::catalog::MessageStatus;
+use super::theme::{
+    APPROVED, INK, MUTED, danger_button, dialog_window, error_label, primary_button,
+    secondary_button, semi, text, text_input,
+};
 
 impl FluentEditorApp {
     /// First-open source-locale chooser: shown once per project (until a
@@ -25,51 +27,42 @@ impl FluentEditorApp {
         let mut open = true;
         let mut confirm = false;
         let mut dismiss = false;
-        egui::Window::new("Choose the source locale")
-            .collapsible(false)
-            .resizable(false)
+        dialog_window("Choose the source locale")
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(400.0);
-                ui.label(
-                    "Which locale holds the source catalogs that all other \
-                     languages are translated from? This is remembered for \
-                     this project, so you won't be asked again.",
-                );
-                ui.add_space(6.0);
+                ui.set_width(360.0);
+                ui.label(text("Which language holds the source catalogs?", 13.0, INK));
+                ui.add_space(8.0);
                 for code in &codes {
                     let selected = self.source_picker_choice.as_deref() == Some(code.as_str());
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(selected, code).clicked() {
+                        if ui
+                            .selectable_label(selected, semi(code.clone(), 13.5, INK))
+                            .clicked()
+                        {
                             self.source_picker_choice = Some(code.clone());
                         }
                         if *code == suggested {
-                            ui.label(RichText::new("(suggested)").weak().italics().size(11.0));
+                            ui.label(text("(suggested)", 12.0, MUTED));
                         }
                     });
                 }
                 if let Some(error) = &self.source_picker_error {
-                    ui.label(
-                        RichText::new(error)
-                            .color(status_color(MessageStatus::Invalid))
-                            .size(12.0),
-                    );
+                    error_label(ui, error.clone());
                 }
-                ui.add_space(8.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
                             self.source_picker_choice.is_some(),
-                            egui::Button::new("Use as source and remember")
-                                .small()
-                                .fill(ACCENT),
+                            primary_button("Use as source and remember"),
                         )
                         .clicked()
                     {
                         confirm = true;
                     }
-                    if ui.add(egui::Button::new("Not now").small()).clicked() {
+                    if ui.add(secondary_button("Not now")).clicked() {
                         dismiss = true;
                     }
                 });
@@ -88,23 +81,19 @@ impl FluentEditorApp {
         let mut open = true;
         let mut create = false;
         let mut cancel = false;
-        egui::Window::new("Create new language")
-            .collapsible(false)
-            .resizable(false)
+        dialog_window("Create new language")
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.label(
-                    "A new locale folder is created next to the existing ones, with a \
-                     catalog for every source file. Source text is copied in as a \
-                     starting point, but the new language starts completely \
-                     untranslated (0%) — and stays that way after reopening until \
-                     you translate each message.",
-                );
-                ui.add_space(6.0);
+                ui.set_width(360.0);
+                ui.label(text(
+                    "Creates a new language from the source catalogs. It starts untranslated.",
+                    13.0,
+                    INK,
+                ));
+                ui.add_space(8.0);
                 let response = ui.add(
-                    TextEdit::singleline(&mut self.new_language_input)
+                    text_input(&mut self.new_language_input)
                         .hint_text("Language code, e.g. fr, pt-BR, zh-Hans")
                         .desired_width(f32::INFINITY),
                 );
@@ -114,44 +103,29 @@ impl FluentEditorApp {
                 }
                 match validate_locale_code(&self.new_language_input) {
                     Ok(_) if !self.new_language_input.trim().is_empty() => {
-                        ui.label(
-                            RichText::new("Looks good.")
-                                .color(status_color(MessageStatus::Complete))
-                                .size(12.0),
-                        );
+                        ui.label(semi("Looks good.", 12.5, APPROVED));
                     }
                     Ok(_) => {}
                     Err(message) => {
                         if !self.new_language_input.trim().is_empty() {
-                            ui.label(
-                                RichText::new(message)
-                                    .color(status_color(MessageStatus::Invalid))
-                                    .size(12.0),
-                            );
+                            error_label(ui, message);
                         }
                     }
                 }
                 if let Some(error) = &self.new_language_error {
-                    ui.label(
-                        RichText::new(error)
-                            .color(status_color(MessageStatus::Invalid))
-                            .size(12.0),
-                    );
+                    error_label(ui, error.clone());
                 }
-                ui.add_space(8.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let valid = validate_locale_code(&self.new_language_input).is_ok()
                         && !self.new_language_input.trim().is_empty();
                     if ui
-                        .add_enabled(
-                            valid,
-                            egui::Button::new("Create language").small().fill(ACCENT),
-                        )
+                        .add_enabled(valid, primary_button("Create language"))
                         .clicked()
                     {
                         create = true;
                     }
-                    if ui.add(egui::Button::new("Cancel").small()).clicked() {
+                    if ui.add(secondary_button("Cancel")).clicked() {
                         cancel = true;
                     }
                 });
@@ -185,24 +159,21 @@ impl FluentEditorApp {
         if let Some(path) = self.pending_open.clone() {
             let mut discard = false;
             let mut keep = false;
-            egui::Window::new("Discard unsaved changes?")
-                .collapsible(false)
-                .resizable(false)
+            dialog_window("Discard unsaved changes?")
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Opening {} will discard unsaved changes in the current project.",
-                        path.display()
+                    ui.set_width(360.0);
+                    ui.label(text(
+                        format!("Opening {} will discard unsaved changes.", path.display()),
+                        13.0,
+                        INK,
                     ));
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(egui::Button::new("Discard and open").small())
-                            .clicked()
-                        {
+                        if ui.add(danger_button("Discard and open")).clicked() {
                             discard = true;
                         }
-                        if ui.add(egui::Button::new("Cancel").small()).clicked() {
+                        if ui.add(secondary_button("Cancel")).clicked() {
                             keep = true;
                         }
                     });
@@ -219,23 +190,17 @@ impl FluentEditorApp {
         if self.confirm_reload {
             let mut discard = false;
             let mut keep = false;
-            egui::Window::new("Reload from disk?")
-                .collapsible(false)
-                .resizable(false)
+            dialog_window("Reload from disk?")
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(
-                        "Reloading re-reads every catalog from disk and discards unsaved changes.",
-                    );
-                    ui.add_space(8.0);
+                    ui.set_width(360.0);
+                    ui.label(text("Reloading discards unsaved changes.", 13.0, INK));
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(egui::Button::new("Discard and reload").small())
-                            .clicked()
-                        {
+                        if ui.add(danger_button("Discard and reload")).clicked() {
                             discard = true;
                         }
-                        if ui.add(egui::Button::new("Cancel").small()).clicked() {
+                        if ui.add(secondary_button("Cancel")).clicked() {
                             keep = true;
                         }
                     });
@@ -252,33 +217,30 @@ impl FluentEditorApp {
             let mut save_quit = false;
             let mut discard_quit = false;
             let mut keep = false;
-            egui::Window::new("Unsaved changes")
-                .collapsible(false)
-                .resizable(false)
+            dialog_window("Unsaved changes")
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label("This project has unsaved changes.");
+                    ui.set_width(360.0);
+                    ui.label(text("This project has unsaved changes.", 13.0, INK));
                     if self
                         .drafts
                         .as_ref()
                         .is_some_and(|d| d.syntax_error.is_some())
                     {
-                        ui.label(
-                            RichText::new(
-                                "The current message also has invalid edits that will not be saved.",
-                            )
-                            .color(status_color(MessageStatus::Invalid)),
+                        error_label(
+                            ui,
+                            "The current message also has invalid edits that will not be saved.",
                         );
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new("Save and quit").small()).clicked() {
+                        if ui.add(primary_button("Save and quit")).clicked() {
                             save_quit = true;
                         }
-                        if ui.add(egui::Button::new("Discard and quit").small()).clicked() {
+                        if ui.add(danger_button("Discard and quit")).clicked() {
                             discard_quit = true;
                         }
-                        if ui.add(egui::Button::new("Cancel").small()).clicked() {
+                        if ui.add(secondary_button("Cancel")).clicked() {
                             keep = true;
                         }
                     });

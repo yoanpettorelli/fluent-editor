@@ -8,14 +8,16 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, CentralPanel, Key, Panel, RichText, Ui};
+use eframe::egui::{self, CentralPanel, Key, Panel, Ui};
 
 use fluent_editor::catalog::{
     AstEntry, EntryKey, PatternPart, entry_comment, entry_parts, pattern_to_text,
 };
 use fluent_editor::project::Project;
 
-use super::theme::{ACCENT, BG, INK, MISSING, MUTED, SURFACE, bold, semi, text};
+#[cfg(feature = "github")]
+use super::theme::secondary_button;
+use super::theme::{BG, INK, MISSING, MUTED, SURFACE, bold, ghost_button, primary_button, text};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusFilter {
@@ -755,65 +757,27 @@ impl FluentEditorApp {
                 14.0,
                 MUTED,
             ));
-            ui.add_space(18.0);
-            if ui
-                .add(
-                    egui::Button::new(semi("Open a project folder…", 14.0, egui::Color32::WHITE))
-                        .fill(ACCENT),
-                )
-                .clicked()
-            {
+            ui.add_space(24.0);
+            if ui.add(primary_button("Open a project folder…")).clicked() {
                 self.open_project_flow();
             }
             #[cfg(feature = "github")]
             {
                 ui.add_space(8.0);
-                if ui
-                    .add(egui::Button::new(semi("Open from GitHub…", 14.0, INK)))
-                    .clicked()
-                {
+                if ui.add(secondary_button("Open from GitHub…")).clicked() {
                     self.open_import();
                 }
             }
             if let Some(error) = self.error.clone() {
-                ui.add_space(12.0);
+                ui.add_space(16.0);
                 ui.scope(|ui| {
                     ui.set_width(ui.available_width().clamp(0.0, 460.0));
                     ui.label(text(error, 12.5, MISSING));
                 });
-                if ui
-                    .add(
-                        egui::Button::new(semi("Dismiss", 12.0, MUTED))
-                            .frame(false)
-                            .small(),
-                    )
-                    .clicked()
-                {
+                if ui.add(ghost_button("Dismiss", MUTED)).clicked() {
                     self.error = None;
                 }
             }
-            ui.add_space(28.0);
-            // Plain layout sketch (no box), fitted to the window.
-            ui.scope(|ui| {
-                ui.set_width(ui.available_width().clamp(0.0, 460.0));
-                ui.label(text("EXPECTED LAYOUT", 11.0, MUTED));
-                for line in [
-                    "your-project/",
-                    "  locales/            (or l10n/, or the root itself)",
-                    "    en-US/app.ftl   <- source catalogs",
-                    "    fr/app.ftl      <- translations",
-                    "    de/",
-                ] {
-                    ui.label(RichText::new(line).monospace().color(MUTED).size(12.0));
-                }
-                ui.add_space(8.0);
-                ui.label(text(
-                    "Locale folders are detected automatically and missing \
-                     translations fall back to the source.",
-                    12.0,
-                    MUTED,
-                ));
-            });
         });
     }
 
