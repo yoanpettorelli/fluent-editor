@@ -79,6 +79,9 @@ pub fn apply(ctx: &Context) {
     visuals.hyperlink_color = ACCENT;
     visuals.warn_fg_color = REVIEW;
     visuals.error_fg_color = MISSING;
+    // Disabled widgets keep readable text (egui default alpha 0.5
+    // washed out labels like the sidebar's "Saved" state).
+    visuals.disabled_alpha = 0.75;
     visuals.selection.bg_fill = ACCENT_SOFT;
     visuals.selection.stroke = Stroke::new(1.0, ACCENT);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK);
