@@ -41,11 +41,14 @@ jobs:
           # workflow uses a separate "release" key (see release.yml).
           shared-key: dev-test
 
-      # winit (Wayland/X11) links against these system libraries on Linux.
+      # System libraries the Linux build links against: winit
+      # (Wayland/X11), plus libdbus for keyring's Secret Service
+      # backend in the github feature (libdbus-sys probes dbus-1 via
+      # pkg-config, as do the wayland/x11 build scripts).
       - name: Install Linux GUI dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libx11-dev libxkbcommon-x11-dev
+          sudo apt-get install -y libwayland-dev libx11-dev libxkbcommon-x11-dev libdbus-1-dev pkg-config
 
       - name: Format check
         run: cargo fmt --all --check
@@ -94,12 +97,15 @@ jobs:
         with:
           shared-key: dev-test
 
-      # winit (Wayland/X11) links against these system libraries on Linux.
+      # System libraries the Linux build links against: winit
+      # (Wayland/X11), plus libdbus for keyring's Secret Service
+      # backend in the github feature (libdbus-sys probes dbus-1 via
+      # pkg-config, as do the wayland/x11 build scripts).
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libx11-dev libxkbcommon-x11-dev
+          sudo apt-get install -y libwayland-dev libx11-dev libxkbcommon-x11-dev libdbus-1-dev pkg-config
 
       - name: Test (default features)
         run: cargo test --locked

@@ -18,7 +18,7 @@ On Linux you additionally need the native libraries winit links
 against, e.g. on Debian/Ubuntu:
 
 ```sh
-sudo apt install libwayland-dev libx11-dev libxkbcommon-x11-dev
+sudo apt install libwayland-dev libx11-dev libxkbcommon-x11-dev libdbus-1-dev pkg-config
 ```
 
 macOS and Windows build with a plain Rust toolchain.
