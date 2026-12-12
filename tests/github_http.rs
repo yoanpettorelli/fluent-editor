@@ -96,6 +96,11 @@ fn handle_connection(
     options: StubOptions,
     requests: Arc<Mutex<Vec<String>>>,
 ) {
+    // Accepted sockets inherit the listener's non-blocking flag on some
+    // platforms (BSD/macOS): reads would return WouldBlock before the
+    // client even sends, dropping the socket mid-request (client sees
+    // "Connection reset by peer" — a rare flake before this was forced).
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut received: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
