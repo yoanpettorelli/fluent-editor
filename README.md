@@ -45,12 +45,20 @@ in exactly the format they already have.
   source+translation content hashes in a Git-friendly JSON file next
   to each catalog (`fr/app.ftl` → `fr/app.approvals.json` — separate
   from the `.ftl` files, saved immediately, deterministic so diffs
-  stay clean and a future GitHub sync can carry them); editing either
+  stay clean); editing either
   side afterwards automatically demotes the message to
   *Needs Review* until it's approved again. Text **identical to the
   source** counts as untranslated until explicitly approved — use
   **Keep source text & approve** for strings that are intentionally
   the same in every locale.
+- **Optional GitHub sync** (`--features github`, off by default) —
+  manual sync with a public/private repository through the GitHub
+  API, no clone: maintainers push a persistent shared or
+  per-language branch and open a PR directly; contributors push to
+  their fork and open a cross-repository PR. Approval JSON stays
+  local unless the repository opts in via
+  `.fluent-editor/github-policy.json`. See
+  [docs/GITHUB_INTEGRATION.md](docs/GITHUB_INTEGRATION.md).
 - **Search & filters** — full-text search over ids, source text,
   translations and comments, plus *Missing / Invalid / Translated /
   Approved / Needs Review* status filters.
@@ -158,6 +166,9 @@ src/
                     (`.fluent-editor/project.meta`), untranslated seeds
                     (`state.tsv`), per-catalog approval JSON files
                     (stable hashing, lenient parsing, TSV migration)
+  github/             optional GitHub sync (`--features github`): remote
+                    layout/policy discovery, REST transport, three-way
+                    planning and merge, direct/fork push + PRs
   ui/               egui front-end (binary only)
     app.rs          state, layout, actions
     sidebar.rs      navigation / locales / files / actions
@@ -188,9 +199,9 @@ they are usually identical across locales by design.
   remembered choice you pick the source locale (heuristic suggestion
   preselected), and it's remembered in `.fluent-editor/project.meta`
   afterwards (changeable anytime in the sidebar).
-- No Git/GitHub sync and no translation APIs — by design for now; the
-  catalog/project layers are UI-independent so those can be added later
-  without touching the editor.
+- GitHub sync is optional and manual (`--features github`): it needs
+  a fine-grained token stored in your OS keychain, saved-clean files,
+  and never runs in the background. No translation APIs.
 - Very large catalogs (tens of thousands of messages in one file) are
   not virtualized yet.
 - Cross-file message references are not resolved during validation.

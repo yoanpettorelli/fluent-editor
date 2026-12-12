@@ -1,9 +1,11 @@
 # GitHub integration
 
-**Status:** Design for the implementation in `src/github/`
-(feature `github`, off by default). This document was revised
-before coding to cover maintainers *and* external contributors;
-§13 records what the first implementation deliberately leaves out.
+**Status:** Implemented in `src/github/` behind the off-by-default
+`github` Cargo feature (`cargo run --features github`), with the
+minimal egui front-end in `src/ui/github.rs` and regression tests
+in `tests/github.rs`. This document was revised before coding to
+cover maintainers *and* external contributors; §13 records what
+the first implementation deliberately leaves out.
 
 **Goal:** manual sync of an existing local project folder with a
 public or private GitHub repository through the REST API — no
@@ -164,7 +166,7 @@ local disk, remote target branch, and the merge-base tree
 | local == base, remote differs | download |
 | both differ, equal result | mark synced |
 | both differ | entry-level merge (§below) or conflict |
-| deleted on one side only | conflict (catalogs); approvals-file deletion is a normal upload when shared |
+| deleted on one side only | conflict (catalogs); approvals-file deletion is a normal upload when shared. A locally absent file that was never synced (§5 state) is a download, not a deletion |
 
 `.ftl` merge compares canonical `(EntryKey, PatternPart)` texts
 and entry comments across base/local/remote, then renders the
@@ -222,7 +224,8 @@ optional base branch, branch/target mode, password field,
 Validate & discover → source-language picker → Save) and
 **Sync** (preview groups: upload/download/merged/conflicts/
 skipped, policy notice, commit message, PR checkboxes, progress
-from a single worker thread with cooperative cancellation).
+from a single worker thread; jobs run to completion or timeout —
+there is no cancel button in this iteration).
 No new views, no shortcuts, no polling: sync is manual, and
 with the feature disabled the UI is exactly as before.
 
