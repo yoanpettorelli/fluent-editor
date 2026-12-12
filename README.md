@@ -57,7 +57,9 @@ in exactly the format they already have.
   per-language branch and open a PR directly; contributors push to
   their fork and open a cross-repository PR. Approval JSON stays
   local unless the repository opts in via
-  `.fluent-editor/github-policy.json`. See
+  `.fluent-editor/github-policy.json`. From the welcome screen,
+  **Open from GitHub…** imports a repository's catalogs into a new
+  local folder (no clone). See
   [docs/GITHUB_INTEGRATION.md](docs/GITHUB_INTEGRATION.md).
 - **Search & filters** — full-text search over ids, source text,
   translations and comments, plus *Missing / Invalid / Translated /

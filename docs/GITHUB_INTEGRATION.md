@@ -17,6 +17,10 @@ public or private GitHub repository through the REST API — no
 - **External contributors** without write access push the same
   branch shape to *their fork* and open a cross-repository pull
   request from it.
+- **New users** can start from **Open from GitHub…** on the welcome
+  screen: connect, validate/discover a repository, and import just
+  its Fluent catalogs into a fresh local folder — no existing local
+  project needed, and nothing is created upstream.
 
 Offline use is unchanged: opening, editing, saving, and approving
 never touch the network. Sync runs only from an explicit button,
@@ -217,16 +221,23 @@ not offered — the 60 req/hr IP budget is too small to build on.
 
 ## 10. UI (minimal)
 
-Sidebar gains a `GITHUB` section (connection summary, Sync…,
-Connect…, last-result line). Two dialogs, following existing
+The welcome screen gains **Open from GitHub…** next to
+**Open a project folder…** (feature builds only). The sidebar
+gains a `GITHUB` section (connection summary, Sync…,
+Connect…, last-result line). Three dialogs, following existing
 patterns: **Connect** (owner/repo, optional directory override,
 optional base branch, branch/target mode, password field,
-Validate & discover → source-language picker → Save) and
-**Sync** (preview groups: upload/download/merged/conflicts/
+Validate & discover → source-language picker → Save); **Sync**
+(preview groups: upload/download/merged/conflicts/
 skipped, policy notice, commit message, PR checkboxes, progress
 from a single worker thread; jobs run to completion or timeout —
-there is no cancel button in this iteration).
-No new views, no shortcuts, no polling: sync is manual, and
+there is no cancel button in this iteration); and **Open from
+GitHub** (repository + token, Validate & discover, source
+picker, a destination parent folder — the project is created as
+`<parent>/<repo>`, must not exist or be empty, and is cleaned up
+if writing fails — then Import, which downloads only the scoped
+catalogs, writes the local config/state, and opens the folder).
+No new views, no shortcuts, no polling: sync/import is manual, and
 with the feature disabled the UI is exactly as before.
 
 ## 11. Code layout
@@ -243,9 +254,10 @@ src/github/client.rs    GitHubTransport trait + ureq HttpTransport
 src/github/manifest.rs  tree filtering to sync scope, blob SHA-1
 src/github/plan.rs      three-way classification
 src/github/merge.rs     .ftl / approvals three-way merge
-src/github/sync.rs      orchestration: resolve target, preview, execute
+src/github/sync.rs      orchestration: resolve target, preview, execute,
+                        plus read-only import_catalogs for first open
 src/github/state.rs     github-state.json (local only)
-src/ui/github.rs        job state + Connect/Sync dialogs (binary only)
+src/ui/github.rs        job state + Connect/Sync/Import dialogs (binary only)
 ```
 
 Small additions: `Project::local_sync_files()` snapshot in
@@ -265,7 +277,9 @@ raw-segment helper in `catalog/render.rs` for the merge guard.
   fork push+cross-repo PR, approvals excluded from the PR/commit
   by default and included only when policy enables them,
   per-language scoping, head-moved CAS re-plan, duplicate-PR
-  avoidance, token never in errors.
+  avoidance, token never in errors, import scope/policy and
+  manual directory/source selection; UI unit tests cover import
+  destination rules and write-then-open.
 - Project integration: snapshot conflict on external edit;
   pulled source demoting approvals; new language staying 0%.
 - Manual smoke: public + private throwaway repos, protected
@@ -273,8 +287,8 @@ raw-segment helper in `catalog/render.rs` for the merge guard.
 
 ## 13. Deliberate non-goals / later work
 
-GitHub App device flow (needs the installation spike), opening a
-remote project with no local folder (connect first, then pull),
+GitHub App device flow (needs the installation spike), browsing
+or listing repositories (the user types/pastes owner/repo),
 signed commits (API commits can't use the user's keys), GHES
 hosts, SHA-256 repos, anything outside translation files,
 branch deletion, auto-sync. Per-entry conflict choosing is
