@@ -264,6 +264,121 @@ pub fn validate_and_discover<T: GitHubTransport>(
     })
 }
 
+/// One catalog (or shared approvals file) fetched for import.
+#[derive(Clone, Debug)]
+pub struct ImportedFile {
+    pub repo_path: String,
+    /// Path relative to the new local project root.
+    pub local_rel: PathBuf,
+    pub text: String,
+}
+
+/// Result of importing a repository's catalogs into a fresh local
+/// workspace ("Open from GitHub"). Read-only: nothing is created
+/// or pushed in the repository.
+#[derive(Clone, Debug)]
+pub struct ImportOutcome {
+    /// Effective config with discovered layout/source applied;
+    /// persist locally as `.fluent-editor/github.json`.
+    pub config: RemoteConfig,
+    pub discovered: DiscoveredLayout,
+    pub source_locale: String,
+    pub policy: SharedPolicy,
+    pub files: Vec<ImportedFile>,
+    /// Base branch head the files were imported from.
+    pub base_head: String,
+    /// repo path -> blob SHA, for the initial local sync state.
+    pub blob_shas: BTreeMap<String, String>,
+}
+
+/// Import just the Fluent catalogs under the (possibly
+/// auto-discovered) directory of `config` from its base branch.
+/// Approval JSON is included only when the repository's
+/// shared-metadata policy enables it (§4 of the docs).
+pub fn import_catalogs<T: GitHubTransport>(
+    transport: &T,
+    config: &RemoteConfig,
+) -> GithubResult<ImportOutcome> {
+    config.validate()?;
+    let upstream = get_upstream_repo(transport, config)?;
+    let base_branch = config
+        .base_branch
+        .clone()
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| upstream.default_branch.clone());
+    if base_branch.is_empty() {
+        return Err(GithubError::Unsupported(
+            "repository has no default branch".into(),
+        ));
+    }
+    let base_head = transport
+        .get_ref_sha(&config.owner, &config.repo, &base_branch)?
+        .ok_or_else(|| {
+            GithubError::NotFound(format!(
+                "branch {base_branch} not found (empty repository?)"
+            ))
+        })?;
+    sha256_check(&base_head, "repository")?;
+    let entries = fetch_tree_entries(transport, &config.owner, &config.repo, &base_head)?;
+    let discovered = discover::discover(
+        &entries,
+        config.directory.as_deref(),
+        config.locales_root_rel.as_deref(),
+    )?;
+    let source_locale =
+        discover::resolve_source_locale(config.source_locale.as_deref(), &discovered)?;
+    let policy = detect_policy(
+        transport,
+        &config.owner,
+        &config.repo,
+        &entries,
+        &discovered.directory,
+    )?;
+    let layout = ResolvedLayout {
+        directory: discovered.directory.clone(),
+        locales_root_rel: discovered.locales_root_rel.clone(),
+        single_locale: discovered.single_locale,
+    };
+    let (manifest, _warnings) = manifest::build_manifest(&entries, &layout, policy.shared_metadata);
+
+    let mut files = Vec::new();
+    let mut blob_shas = BTreeMap::new();
+    for (repo_path, entry) in &manifest {
+        let text = fetch_text(transport, &config.owner, &config.repo, entry)?;
+        let local_rel = layout
+            .local_rel_for_repo_path(repo_path)
+            .ok_or_else(|| invalid(format!("cannot map {repo_path} to a local path")))?;
+        blob_shas.insert(repo_path.clone(), entry.sha.clone());
+        files.push(ImportedFile {
+            repo_path: repo_path.clone(),
+            local_rel,
+            text,
+        });
+    }
+    if files.is_empty() {
+        return Err(invalid(
+            "no Fluent catalogs were found in the selected directory",
+        ));
+    }
+
+    let mut effective = config.clone();
+    effective.apply_layout(&discovered);
+    effective.source_locale = Some(source_locale.clone());
+    if effective.base_branch.is_none() {
+        effective.base_branch = Some(base_branch);
+    }
+
+    Ok(ImportOutcome {
+        config: effective,
+        discovered,
+        source_locale,
+        policy,
+        files,
+        base_head,
+        blob_shas,
+    })
+}
+
 fn get_upstream_repo<T: GitHubTransport>(
     transport: &T,
     config: &RemoteConfig,

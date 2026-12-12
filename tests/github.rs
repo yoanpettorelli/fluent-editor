@@ -19,7 +19,7 @@ use fluent_editor::github::config::{BranchMode, RemoteConfig, TargetMode};
 use fluent_editor::github::manifest::{RemoteEntry, blob_sha1};
 use fluent_editor::github::policy::PolicySource;
 use fluent_editor::github::sync::{
-    SyncRequest, TargetKind, execute_sync, preview_sync, validate_and_discover,
+    SyncRequest, TargetKind, execute_sync, import_catalogs, preview_sync, validate_and_discover,
 };
 use fluent_editor::project::LocalSyncFile;
 
@@ -1047,6 +1047,87 @@ fn download_pulls_new_remote_locale() {
     assert_eq!(
         outcome.downloads[0].text.as_deref(),
         Some("hello = Hallo\n")
+    );
+}
+
+#[test]
+fn import_downloads_only_catalogs_and_respects_policy() {
+    // Default: approvals and non-catalog files stay out of the import,
+    // and importing creates nothing upstream.
+    let transport = FakeTransport::with_repo(
+        "contrib",
+        Some("read"),
+        "acme",
+        "app",
+        &[
+            ("locales/en-US/app.ftl", EN),
+            ("locales/fr/app.ftl", FR_BASE),
+            ("src/main.rs", "fn main() {}\n"),
+        ],
+    );
+    let mut config = RemoteConfig::new("acme", "app");
+    config.source_locale = Some("fr".into());
+    let outcome = import_catalogs(&transport, &config).unwrap();
+    assert_eq!(outcome.source_locale, "fr");
+    assert!(!outcome.policy.shared_metadata);
+    let paths: Vec<String> = outcome.files.iter().map(|f| f.repo_path.clone()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "locales/en-US/app.ftl".to_string(),
+            "locales/fr/app.ftl".to_string()
+        ]
+    );
+    let fr = outcome
+        .files
+        .iter()
+        .find(|f| f.repo_path == "locales/fr/app.ftl")
+        .unwrap();
+    assert_eq!(fr.local_rel, PathBuf::from("locales/fr/app.ftl"));
+    assert_eq!(fr.text, FR_BASE);
+    assert!(outcome.blob_shas.contains_key("locales/fr/app.ftl"));
+    // Read-only: no branch or fork was created by importing.
+    assert!(
+        transport
+            .get_ref_sha("acme", "app", "fluent-editor/translations")
+            .unwrap()
+            .is_none()
+    );
+    assert!(transport.get_repo("contrib", "app").is_err());
+
+    // Shared-metadata opt-in brings approvals along.
+    let shared = FakeTransport::with_repo(
+        "contrib",
+        Some("read"),
+        "acme",
+        "app",
+        &[
+            (
+                ".fluent-editor/github-policy.json",
+                "{\"version\":1,\"shared_metadata\":true}\n",
+            ),
+            ("apps/i18n/en-US/app.ftl", EN),
+            ("apps/i18n/fr/app.ftl", FR_BASE),
+            ("apps/i18n/fr/app.approvals.json", APPROVALS),
+        ],
+    );
+    let mut manual = RemoteConfig::new("acme", "app");
+    manual.directory = Some("apps".into());
+    let outcome = import_catalogs(&shared, &manual).unwrap();
+    assert!(outcome.policy.shared_metadata);
+    assert_eq!(outcome.config.directory.as_deref(), Some("apps"));
+    assert_eq!(outcome.config.locales_root_rel.as_deref(), Some("i18n"));
+    assert!(
+        outcome
+            .files
+            .iter()
+            .any(|f| f.repo_path.ends_with("app.approvals.json"))
+    );
+    assert!(
+        outcome
+            .files
+            .iter()
+            .any(|f| f.local_rel.as_path() == std::path::Path::new("i18n/fr/app.ftl"))
     );
 }
 
